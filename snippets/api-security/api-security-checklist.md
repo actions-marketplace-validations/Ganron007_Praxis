@@ -322,13 +322,13 @@ function toPublicUser(user: User) {
 ### 17. [ ] Audit logging for sensitive actions
 
 ```typescript
-async function sensitiveAction(userId: string, action: string, data: any) {
+async function sensitiveAction(userId: string, action: string, data: any, request?: Request) {
   await db.auditLog.create({
     data: {
       userId,
       action,
       metadata: JSON.stringify(data),
-      ip: request.headers.get('x-forwarded-for'),
+      ip: request?.headers.get('x-forwarded-for') || 'unknown',
       timestamp: new Date(),
     },
   });

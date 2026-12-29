@@ -43,11 +43,12 @@ const MEMORY_FILE = 'memory.json';
 const SNIPPET_HASH_LEN = 120;
 
 export class SecurityMemory {
-  constructor(rootPath) {
+  constructor(rootPath, options = {}) {
     this.rootPath   = rootPath;
-    this.memoryDir  = path.join(rootPath, MEMORY_DIR);
+    this.memoryDir  = options.stateDir || path.join(rootPath, MEMORY_DIR);
     this.memoryPath = path.join(this.memoryDir, MEMORY_FILE);
     this._data      = null; // lazy-loaded
+    this._index     = null; // cached key -> entry Map (CODE-11)
   }
 
   // ===========================================================================
@@ -73,7 +74,16 @@ export class SecurityMemory {
     return this._data;
   }
 
+  /** Cached key -> entry index (CODE-11): built once, invalidated on save. */
+  _getIndex() {
+    if (!this._index) {
+      this._index = new Map(this._load().entries.map(e => [e.key, e]));
+    }
+    return this._index;
+  }
+
   _save() {
+    this._index = null; // mutations invalidate the cached lookup map
     try {
       if (!fs.existsSync(this.memoryDir)) {
         fs.mkdirSync(this.memoryDir, { recursive: true });
@@ -93,7 +103,7 @@ export class SecurityMemory {
    */
   static keyOf(finding) {
     const rule     = finding.rule    || '';
-    const file     = finding.file    ? path.basename(finding.file) : '';
+    const file     = finding.file    ? String(finding.file).replace(/\\/g, '/').replace(/^\/+/, '') : '';
     const snippet  = (finding.matched || finding.title || '').slice(0, SNIPPET_HASH_LEN);
     return createHash('sha256').update(`${rule}::${file}::${snippet}`).digest('hex').slice(0, 16);
   }
@@ -182,13 +192,13 @@ export class SecurityMemory {
       return { kept: findings, suppressed: [], suppressedCount: 0 };
     }
 
-    const keySet = new Set(data.entries.map(e => e.key));
+    const byKey = this._getIndex();
     const kept       = [];
     const suppressed = [];
 
     for (const f of findings) {
       const key    = SecurityMemory.keyOf(f);
-      const entry  = data.entries.find(e => e.key === key);
+      const entry  = byKey.get(key);
       if (entry) {
         suppressed.push({ ...f, memorySuppressed: true, suppressionReason: entry.reason });
       } else {
@@ -240,10 +250,16 @@ export class SecurityMemory {
 
 import chalk from 'chalk';
 import * as output from './output.js';
+import { resolveScanDirs } from '../core/results-dir.js';
 
 export async function memoryCommand(subcommand, args = [], options = {}) {
   const rootPath = path.resolve(options.path || '.');
-  const memory   = new SecurityMemory(rootPath);
+  // Scans externalize memory under resolveScanDirs(...).stateDir. Resolve the
+  // same location here so `project memory list/forget/clear` operates on the
+  // entries scans actually write instead of an unused <root>/.praxis file.
+  let stateDir;
+  try { stateDir = resolveScanDirs(rootPath).stateDir; } catch { stateDir = undefined; }
+  const memory = new SecurityMemory(rootPath, { stateDir });
 
   switch (subcommand) {
     case 'list':

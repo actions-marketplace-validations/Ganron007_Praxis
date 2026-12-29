@@ -30,6 +30,7 @@ export class Scope {
     this.parent = parent;
     this.children = [];
     this.variables = new Map(); // name -> { kind, init, isStatic, line, isParam, sanitized }
+    this.params = [];           // parameter names (FUNCTION scopes; consumed by TaintTracker/DeepAnalyzer)
     this.imports = new Map();   // name -> { source, importedName, line }
   }
 
@@ -93,6 +94,43 @@ export class ScopeTree {
     for (const node of this.ast.body) {
       this._processNode(node, this.globalScope);
     }
+    this._reparentNestedFunctions();
+  }
+
+  /**
+   * Synthesized callback/method FUNCTION scopes are appended at program
+   * level (parent = GLOBAL) by the parser. Re-parent each FUNCTION scope
+   * into the smallest strictly-containing scope so lexical lookup through
+   * ancestors (closures) resolves correctly. Equal-range scopes are left
+   * alone (their parent was assigned deliberately by _processNode).
+   */
+  _reparentNestedFunctions() {
+    const all = [];
+    const walk = (scope) => {
+      for (const child of scope.children) {
+        all.push(child);
+        walk(child);
+      }
+    };
+    walk(this.globalScope);
+    const spanOf = (s) => s.range.endLine - s.range.startLine;
+    const ordered = [...all].sort((a, b) => spanOf(b) - spanOf(a));
+    for (const scope of ordered) {
+      if (scope.type !== ScopeType.FUNCTION) continue;
+      let best = null;
+      for (const cand of all) {
+        if (cand === scope) continue;
+        if (cand.range.startLine <= scope.range.startLine && scope.range.endLine <= cand.range.endLine
+          && !(cand.range.startLine === scope.range.startLine && cand.range.endLine === scope.range.endLine)) {
+          if (!best || spanOf(cand) < spanOf(best)) best = cand;
+        }
+      }
+      if (best && best !== scope.parent) {
+        if (scope.parent) scope.parent.children = scope.parent.children.filter(c => c !== scope);
+        scope.parent = best;
+        best.children.push(scope);
+      }
+    }
   }
 
   _processNode(node, currentScope) {
@@ -117,6 +155,7 @@ export class ScopeTree {
         // Register parameters
         if (Array.isArray(node.params)) {
           for (const param of node.params) {
+            fnScope.params.push(param);
             fnScope.addVariable(param, {
               kind: 'param',
               init: null,
@@ -124,6 +163,12 @@ export class ScopeTree {
               isParam: true,
               line: node.line,
             });
+          }
+        }
+        // Traverse parsed function body statements in this lexical scope
+        if (Array.isArray(node.body)) {
+          for (const child of node.body) {
+            this._processNode(child, fnScope);
           }
         }
         break;
@@ -143,6 +188,11 @@ export class ScopeTree {
           isStatic: true,
           line: node.line,
         });
+        if (Array.isArray(node.body)) {
+          for (const child of node.body) {
+            this._processNode(child, classScope);
+          }
+        }
         break;
       }
 
@@ -155,6 +205,9 @@ export class ScopeTree {
               isStatic: decl.isStatic,
               line: decl.line,
             });
+            if (decl.fnNode) {
+              this._processNode(decl.fnNode, currentScope);
+            }
           }
         }
         break;
@@ -204,6 +257,30 @@ export class ScopeTree {
           'try'
         );
         currentScope.children.push(tryScope);
+        if (Array.isArray(node.body)) {
+          for (const child of node.body) {
+            this._processNode(child, tryScope);
+          }
+        }
+        break;
+      }
+
+      case NodeType.WITH_STATEMENT: {
+        const blockScope = new Scope(
+          ScopeType.BLOCK,
+          node.range,
+          currentScope,
+          'with'
+        );
+        currentScope.children.push(blockScope);
+        for (const target of node.targets || []) {
+          blockScope.addVariable(target, { kind: 'with', line: node.line });
+        }
+        if (Array.isArray(node.body)) {
+          for (const child of node.body) {
+            this._processNode(child, blockScope);
+          }
+        }
         break;
       }
 
@@ -221,13 +298,20 @@ export class ScopeTree {
   getScopeAt(line) {
     let current = this.globalScope;
 
+    // Siblings can overlap (e.g. a CLASS range spanning its method FUNCTION
+    // scopes, which the parser emits as top-level siblings). First-match
+    // would stop at the class; pick the smallest containing range instead.
     const findDeepest = (scope) => {
+      let best = null;
       for (const child of scope.children) {
-        if (child.containsLine(line)) {
-          current = child;
-          findDeepest(child);
-          break;
-        }
+        if (!child.containsLine(line)) continue;
+        if (!best) { best = child; continue; }
+        const span = (s) => s.range.endLine - s.range.startLine;
+        if (span(child) < span(best)) best = child;
+      }
+      if (best) {
+        current = best;
+        findDeepest(best);
       }
     };
 

@@ -12,8 +12,8 @@
  *   4. Agent configs can't read credential files without restriction
  *
  * USAGE:
- *   praxis env-audit [path]
- *   praxis env-audit . --json
+ *   praxis scan env [path]
+ *   praxis scan env . --json
  *
  * EXIT CODES:
  *   0 — clean
@@ -25,7 +25,7 @@ import path from 'path';
 import fg from '../core/glob.js';
 import chalk from 'chalk';
 import ora from 'ora';
-import { execFileSync } from 'child_process';
+import { execFileSafe } from '../core/safe-exec.js';
 import { SECRET_PATTERNS, SKIP_DIRS } from '../utils/patterns.js';
 import { isDocumentedSecretExample } from '../utils/entropy.js';
 
@@ -39,24 +39,28 @@ const SAFE_KEY_PATTERNS = /^(?:NEXT_PUBLIC_|REACT_APP_|VITE_|NUXT_PUBLIC_|NODE_E
 // ENV AUDIT COMMAND
 // =============================================================================
 
-export async function envAuditCommand(targetPath = '.', options) {
+export async function envAuditCommand(targetPath = '.', options = {}) {
   const absolutePath = path.resolve(targetPath);
-  const spinner = ora('Auditing credential environment...').start();
+  const machineOutput = !!options.json;
+  const spinner = machineOutput ? null : ora('Auditing credential environment...').start();
 
   const findings = [];
 
   try {
     // ── Step 1: Find all .env files ──────────────────────────────────────────
     const envFiles = await findEnvFiles(absolutePath);
-    spinner.text = `Found ${envFiles.length} .env file(s)`;
+    if (spinner) spinner.text = `Found ${envFiles.length} .env file(s)`;
 
     if (envFiles.length === 0) {
-      spinner.succeed('No .env files found — nothing to audit.');
+      if (spinner) spinner.succeed('No .env files found — nothing to audit.');
+      if (machineOutput) {
+        console.log(JSON.stringify({ findings: [], envFiles: 0, clean: true }, null, 2));
+      }
       return;
     }
 
     // ── Step 2: Check .gitignore coverage ────────────────────────────────────
-    spinner.text = 'Checking .gitignore coverage...';
+    if (spinner) spinner.text = 'Checking .gitignore coverage...';
     for (const envFile of envFiles) {
       const relPath = path.relative(absolutePath, envFile).replace(/\\/g, '/');
       const basename = path.basename(envFile);
@@ -77,7 +81,7 @@ export async function envAuditCommand(targetPath = '.', options) {
     }
 
     // ── Step 3: Parse .env values and cross-reference against source ─────────
-    spinner.text = 'Cross-referencing credentials against source files...';
+    if (spinner) spinner.text = 'Cross-referencing credentials against source files...';
     // Only cross-reference real .env files, not .env.example/.env.sample
     const realEnvFiles = envFiles.filter(f => !/\.env\.(?:example|sample|template)$/i.test(path.basename(f)));
     const envValues = parseEnvFiles(realEnvFiles);
@@ -112,7 +116,7 @@ export async function envAuditCommand(targetPath = '.', options) {
     }
 
     // ── Step 4: Check git history for committed .env files ───────────────────
-    spinner.text = 'Checking git history for committed credentials...';
+    if (spinner) spinner.text = 'Checking git history for committed credentials...';
     const historyLeaks = checkGitHistory(absolutePath);
     for (const leak of historyLeaks) {
       findings.push({
@@ -125,7 +129,7 @@ export async function envAuditCommand(targetPath = '.', options) {
     }
 
     // ── Step 5: Check .projects manifest for credential leaks ────────────────
-    spinner.text = 'Checking .projects manifest...';
+    if (spinner) spinner.text = 'Checking .projects manifest...';
     const projectsDir = path.join(absolutePath, '.projects');
     if (fs.existsSync(projectsDir)) {
       const projectsFiles = await fg(['**/*'], {
@@ -138,16 +142,16 @@ export async function envAuditCommand(targetPath = '.', options) {
         try {
           const content = fs.readFileSync(pFile, 'utf-8');
           for (const pattern of SECRET_PATTERNS) {
-            pattern.pattern.lastIndex = 0;
+            pattern.regex.lastIndex = 0;
             let match;
-            while ((match = pattern.pattern.exec(content)) !== null) {
-              if (isDocumentedSecretExample(pattern.name, match[0])) continue;
+            while ((match = pattern.regex.exec(content)) !== null) {
+              if (isDocumentedSecretExample(pattern.rule, match[0])) continue;
               const relPath = path.relative(absolutePath, pFile).replace(/\\/g, '/');
               findings.push({
                 type: 'projects-manifest',
                 severity: 'critical',
                 file: relPath,
-                message: `${pattern.name} found in .projects manifest — credentials should not be in the manifest`,
+                message: `${pattern.title} found in .projects manifest — credentials should not be in the manifest`,
                 fix: 'Remove credential values from .projects/ config. Stripe Projects stores credentials server-side.',
               });
             }
@@ -159,7 +163,7 @@ export async function envAuditCommand(targetPath = '.', options) {
     }
 
     // ── Step 6: Check agent config access to .env files ──────────────────────
-    spinner.text = 'Checking agent config access to credential files...';
+    if (spinner) spinner.text = 'Checking agent config access to credential files...';
     const agentConfigs = await fg([
       '.claude/settings.json',
       '.cursorrules',
@@ -198,11 +202,11 @@ export async function envAuditCommand(targetPath = '.', options) {
     }
 
     // ── Output ───────────────────────────────────────────────────────────────
-    spinner.stop();
+    if (spinner) spinner.stop();
 
-    if (options.json) {
+    if (machineOutput) {
       console.log(JSON.stringify({ findings, envFiles: envFiles.length, clean: findings.length === 0 }, null, 2));
-      process.exit(findings.length > 0 ? 1 : 0);
+      process.exitCode = findings.length > 0 ? 1 : 0;
       return;
     }
 
@@ -214,7 +218,7 @@ export async function envAuditCommand(targetPath = '.', options) {
     if (findings.length === 0) {
       console.log(chalk.green('  ✔ Environment is clean. No credential leaks detected.\n'));
       console.log(chalk.gray('  Tip: run this after every `stripe projects env --pull` or credential sync.\n'));
-      process.exit(0);
+      process.exitCode = 0;
       return;
     }
 
@@ -248,11 +252,15 @@ export async function envAuditCommand(targetPath = '.', options) {
       console.log(chalk.yellow(`  ⚠ ${findings.length} issue(s) found. Review before committing.\n`));
     }
 
-    process.exit(1);
+    process.exitCode = 1;
+    return;
 
   } catch (err) {
-    spinner.fail(`Env audit error: ${err.message}`);
-    process.exit(1);
+    if (spinner) spinner.fail(`Env audit error: ${err.message}`);
+    else if (machineOutput) console.log(JSON.stringify({ error: err.message, findings, clean: false }, null, 2));
+    else console.error(`Env audit error: ${err.message}`);
+    process.exitCode = 1;
+    return;
   }
 }
 
@@ -320,7 +328,7 @@ async function findSourceFiles(rootPath) {
 
 function checkGitignored(rootPath, relPath) {
   try {
-    execFileSync('git', ['check-ignore', '-q', relPath], { cwd: rootPath, stdio: 'pipe' });
+    execFileSafe('git', ['check-ignore', '-q', relPath], { cwd: rootPath, stdio: 'pipe' });
     return true; // exit 0 means it IS ignored
   } catch {
     return false; // exit 1 means it is NOT ignored
@@ -329,7 +337,7 @@ function checkGitignored(rootPath, relPath) {
 
 function checkGitHistory(rootPath) {
   try {
-    const result = execFileSync('git', ['log', '--all', '--diff-filter=A', '--name-only', '--pretty=format:'], {
+    const result = execFileSafe('git', ['log', '--all', '--diff-filter=A', '--name-only', '--pretty=format:'], {
       cwd: rootPath,
       stdio: ['pipe', 'pipe', 'pipe'],
       maxBuffer: 5 * 1024 * 1024,

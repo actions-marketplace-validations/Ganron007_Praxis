@@ -24,10 +24,7 @@
  */
 
 import fs from 'fs';
-import path from 'path';
-
-const FIX_LOG = path.join('.praxis', 'fixes.jsonl');
-const FAILURE_LOG = path.join('.praxis', 'failures.jsonl');
+import { resolveFixLedger } from '../core/fix-plan.js';
 
 /**
  * Reads a JSONL log, tolerating absence and malformed lines.
@@ -63,7 +60,8 @@ export function isReversible(plan) {
   const files = plan?.files;
   if (!Array.isArray(files) || files.length === 0) return false;
   return files.some(fc =>
-    fc && (fc.create === true || fc.append !== undefined || Array.isArray(fc.edits) && fc.edits.length > 0)
+    fc && typeof fc._afterHash === 'string' && /^[a-f0-9]{64}$/i.test(fc._afterHash) &&
+    (fc.create === true || fc.append !== undefined || Array.isArray(fc.edits) && fc.edits.length > 0)
   );
 }
 
@@ -83,8 +81,18 @@ export function readFixLedger(rootPath = process.cwd()) {
   // advertises. A missing root falls back to the cwd, which simply yields no ledger.
   const root = typeof rootPath === 'string' && rootPath.length > 0 ? rootPath : process.cwd();
 
-  const fixes = readJsonl(path.join(root, FIX_LOG));
-  const failures = readJsonl(path.join(root, FAILURE_LOG));
+  const ledgerPath = file => {
+    try { return resolveFixLedger(root, { file }).file; }
+    catch (err) { return { missing: true, error: /not found/i.test(err.message) ? null : err.message }; }
+  };
+  const fixesPath = ledgerPath('fixes.jsonl');
+  const failuresPath = ledgerPath('failures.jsonl');
+  const fixes = typeof fixesPath === 'string'
+    ? readJsonl(fixesPath)
+    : { entries: [], unreadable: 0, error: fixesPath.error };
+  const failures = typeof failuresPath === 'string'
+    ? readJsonl(failuresPath)
+    : { entries: [], unreadable: 0, error: failuresPath.error };
 
   return {
     applied: fixes.entries,

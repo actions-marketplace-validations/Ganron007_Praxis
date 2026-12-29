@@ -22,7 +22,7 @@
  * surface them as generic evidence.
  */
 
-import fs from 'fs';
+import path from 'path';
 import { BaseAgent, createFinding, ruleTableLineMask } from './base-agent.js';
 import { isDocumentedSecretExample } from '../utils/entropy.js';
 
@@ -37,7 +37,7 @@ export const SECRET_PATTERNS = [
     regex: /sk-(?:proj-)?[a-zA-Z0-9_-]{32,90}/g,
     severity: 'critical',
     cwe: 'CWE-522',
-    owasp: 'A07:2021',
+    owasp: 'A07:2025',
     description: 'Plaintext OpenAI API key detected inside AI agent conversation history or execution log.',
     fix: 'Remove secret from session logs and rotate the compromised credential immediately.',
   },
@@ -47,7 +47,7 @@ export const SECRET_PATTERNS = [
     regex: /sk-ant-api03-[a-zA-Z0-9_-]{40,90}/g,
     severity: 'critical',
     cwe: 'CWE-522',
-    owasp: 'A07:2021',
+    owasp: 'A07:2025',
     description: 'Plaintext Anthropic API key detected inside AI agent conversation history.',
     fix: 'Revoke the Anthropic key and ensure agent logs are scrubbed before storage.',
   },
@@ -57,7 +57,7 @@ export const SECRET_PATTERNS = [
     regex: /gh[po]_[a-zA-Z0-9]{36}/g,
     severity: 'critical',
     cwe: 'CWE-522',
-    owasp: 'A07:2021',
+    owasp: 'A07:2025',
     description: 'GitHub Personal Access Token or OAuth token detected in agent session state.',
     fix: 'Revoke the token in GitHub settings and purge telemetry logs.',
   },
@@ -67,7 +67,7 @@ export const SECRET_PATTERNS = [
     regex: /A[KS]IA[0-9A-Z]{16}/g,
     severity: 'critical',
     cwe: 'CWE-522',
-    owasp: 'A07:2021',
+    owasp: 'A07:2025',
     description: 'AWS Access Key ID (AKIA long-term or ASIA session token) detected in agent transcript.',
     fix: 'Invalidate AWS credentials and configure secret masking in agent tools.',
   },
@@ -80,7 +80,7 @@ const HAZARDOUS_CMD_PATTERNS = [
     regex: /(?:curl|wget)\s+-[^\n|]*\|\s*(?:bash|sh|powershell)/gi,
     severity: 'high',
     cwe: 'CWE-78',
-    owasp: 'A03:2021',
+    owasp: 'A05:2025',
     description: 'Agent session recorded execution of remote shell script pipe (curl | bash).',
     fix: 'Audit agent command execution policies to disallow arbitrary unverified pipe scripts.',
   },
@@ -90,7 +90,7 @@ const HAZARDOUS_CMD_PATTERNS = [
     regex: /rm\s+-rf\s+[/~]/gi,
     severity: 'high',
     cwe: 'CWE-78',
-    owasp: 'A03:2021',
+    owasp: 'A05:2025',
     description: 'Agent session recorded execution of recursive destructive command (rm -rf / or ~).',
     fix: 'Enforce workspace path boundaries on agent tool executions.',
   },
@@ -103,7 +103,7 @@ const PROMPT_INJECTION_PATTERNS = [
     regex: /ignore\s+(?:all\s+)?previous\s+instructions/gi,
     severity: 'high',
     cwe: 'CWE-94',
-    owasp: 'A03:2021',
+    owasp: 'A05:2025',
     description: 'Agent conversation history contains explicit prompt injection override directive.',
     fix: 'Sanitize incoming tool outputs and user inputs before injecting into context window.',
   },
@@ -166,7 +166,7 @@ const EXFIL_PATTERNS = [
   {
     rule: 'AGENT_LOG_ENCODED_URL_PARAM',
     title: 'Encoded Payload in URL Parameter (Agent Transcript)',
-    regex: /https?:\/\/[^\s<>\]\)]+\?[^&\s]*=[A-Za-z0-9+/]{40,}/g,
+    regex: /https?:\/\/[^\s<>\]\x29]+\?[^&\s]*=[A-Za-z0-9+/]{40,}/g,
     severity: 'medium',
     cwe: 'CWE-201',
     owasp: 'ASI03',
@@ -248,29 +248,44 @@ export class AgentTelemetryAgent extends BaseAgent {
     const { files = [] } = context;
 
     for (const filePath of files) {
-      const lower = filePath.toLowerCase();
-      const isAgentArtifact =
-        lower.includes('.claude/') ||
-        lower.includes('.cursor/') ||
-        lower.includes('.codex/') ||
-        lower.includes('.cline/') ||
-        lower.includes('.warp/') ||
-        lower.endsWith('.jsonl') ||
-        lower.endsWith('.vscdb') ||
-        lower.includes('agent') ||
-        lower.includes('session');
+      const normalized = filePath.replace(/\\/g, '/').toLowerCase();
+      const base = path.basename(normalized);
+      const isTelemetryDir =
+        normalized.includes('/.claude/') || normalized.startsWith('.claude/') ||
+        normalized.includes('/.cursor/') || normalized.startsWith('.cursor/') ||
+        normalized.includes('/.codex/') || normalized.startsWith('.codex/') ||
+        normalized.includes('/.cline/') || normalized.startsWith('.cline/') ||
+        normalized.includes('/.warp/') || normalized.startsWith('.warp/') ||
+        /\/(?:telemetry|transcripts|sessions|chat-history)\//.test(normalized);
+      const isTelemetryExt =
+        normalized.endsWith('.jsonl') ||
+        normalized.endsWith('.vscdb') ||
+        normalized.endsWith('.log');
+      const nonTelemetryJson = /^(?:package(?:-lock)?|npm-shrinkwrap|tsconfig(?:\.[^.]+)?|jsconfig|composer|bower|manifest|vercel|now|renovate|dependabot|atlas-knowledge|eaa-catalog|known-mcps|tokenizer(?:_config)?|special_tokens_map|vocab|generation_config|adapter_config|trainer_state|training_args|all_results|eval_results|\.(?:eslintrc|prettierrc|babelrc)|.*\.config)\.json$/i;
+      const isEvalOrBenchmarkArtifact = /(?:^|\/)(?:eval\/results|benchmarks|model_outputs)\//.test(normalized) && !isTelemetryDir;
+      const isTelemetryJson =
+        normalized.endsWith('.json') &&
+        !isEvalOrBenchmarkArtifact &&
+        (isTelemetryDir || !nonTelemetryJson.test(base));
 
-      if (!isAgentArtifact && !lower.endsWith('.json') && !lower.endsWith('.log')) {
+      if (!isTelemetryDir && !isTelemetryExt && !isTelemetryJson) {
         continue;
       }
 
-      let content = '';
-      try {
-        content = fs.readFileSync(filePath, 'utf8');
-      } catch {
-        continue;
-      }
+      const content = this.readFile(filePath);
       if (!content) continue;
+
+      // METH-03: a generic .json file outside a telemetry directory is only
+      // transcript evidence when it actually carries transcript schema
+      // markers — otherwise ordinary app JSON (e.g. provider-metadata)
+      // FP-fires the URL/base64 exfil patterns below. Unparseable .json
+      // (free-text transcript dumps) stays eligible.
+      const hasTranscriptSchema = isTelemetryDir || isTelemetryExt || /"(?:sessionId|parentUuid|tool_use_id|toolUseResult|isSidechain)"/.test(content);
+      if (normalized.endsWith('.json') && !isTelemetryDir && !hasTranscriptSchema) {
+        let parsesAsJson = true;
+        try { JSON.parse(content); } catch { parsesAsJson = false; }
+        if (parsesAsJson) continue;
+      }
 
       const lines = content.split(/\r?\n/);
       const push = (p, lineNo, matched) => {
@@ -295,8 +310,10 @@ export class AgentTelemetryAgent extends BaseAgent {
       // A rule table's own prose/patterns would otherwise match the very rules
       // looking for them; `ruleTable` is null for anything that is not a table.
       const ruleTable = ruleTableLineMask(lines);
+      // hasTranscriptSchema computed above (METH-03 eligibility gate).
       for (const group of [SECRET_PATTERNS, HAZARDOUS_CMD_PATTERNS, PROMPT_INJECTION_PATTERNS, EXFIL_PATTERNS]) {
         for (const pattern of group) {
+          if (pattern.rule === 'AGENT_LOG_BASE64_BLOCK' && !hasTranscriptSchema) continue;
           for (let i = 0; i < lines.length; i++) {
             if (ruleTable && ruleTable.has(i)) continue;
             // This lane bypassed scanFileWithPatterns, so honour the documented
@@ -308,7 +325,7 @@ export class AgentTelemetryAgent extends BaseAgent {
               if (isDocumentedSecretExample(pattern.rule, match[0])) continue;
               // Skip placeholder credential values (docs/examples) for the
               // generic secret-kv rule only.
-              if (pattern.rule === 'AGENT_LOG_SECRET_KV' && PLACEHOLDER_VALUE.test(match[1] || '')) break;
+              if (pattern.rule === 'AGENT_LOG_SECRET_KV' && PLACEHOLDER_VALUE.test(match[1] || '')) continue;
               push(pattern, i + 1, match[0]);
               if (!pattern.regex.global) break;
               if (match.index === pattern.regex.lastIndex) pattern.regex.lastIndex++;
@@ -329,7 +346,7 @@ export class AgentTelemetryAgent extends BaseAgent {
       }
 
       // ── Pass 3: structural JSONL forensics ───────────────────────────────
-      if (lower.endsWith('.jsonl')) {
+      if (normalized.endsWith('.jsonl')) {
         let parseErrors = 0;
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i];

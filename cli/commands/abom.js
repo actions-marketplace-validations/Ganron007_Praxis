@@ -10,18 +10,20 @@
  *   praxis abom . -o agent-bom.json  Custom output path
  */
 
+import fs from 'fs';
 import path from 'path';
 import chalk from 'chalk';
 import { ABOMGenerator } from '../agents/abom-generator.js';
 import * as output from '../utils/output.js';
+import { resolveScanDirs, resolveReportFilePath } from '../core/results-dir.js';
 
 export async function abomCommand(targetPath = '.', options = {}) {
   const absolutePath = path.resolve(targetPath);
-  const outputFile = options.output || 'abom.json';
-
-  console.log();
-  output.header('Praxis — Agent Bill of Materials');
-  console.log();
+  const explicitOutDir = options.outDir || options.resultsDir || null;
+  const { reportsDir } = resolveScanDirs(absolutePath, explicitOutDir);
+  const outputFile = options.output && options.output !== 'abom.json'
+    ? (explicitOutDir ? resolveReportFilePath(reportsDir, options.output) : options.output)
+    : path.join(reportsDir, 'abom.json');
 
   const generator = new ABOMGenerator();
   const bom = generator.generate(absolutePath);
@@ -31,6 +33,11 @@ export async function abomCommand(targetPath = '.', options = {}) {
     return;
   }
 
+  console.log();
+  output.header('Praxis — Agent Bill of Materials');
+  console.log();
+
+  fs.mkdirSync(path.dirname(path.resolve(outputFile)), { recursive: true });
   generator.generateToFile(absolutePath, outputFile);
 
   const agentComponents = bom.components.filter(c => c.properties?.some(p => p.name?.startsWith('agent:')));

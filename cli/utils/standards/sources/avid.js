@@ -19,27 +19,31 @@ export const controls = [
   { id: 'S0400', title: 'Model Bypass / Evasion',          description: 'Crafted inputs bypass model safety or filters.' },
   { id: 'S0500', title: 'Exfiltration via Model Outputs',  description: 'Adversary uses model channel to exfiltrate data.' },
   { id: 'P0201', title: 'Robustness — Adversarial',        description: 'Model degrades under adversarial / OOD inputs.' },
-  { id: 'P0204', title: 'Data Drift',                      description: 'Inputs diverge from training distribution.' },
+  { id: 'P0204', title: 'Data Drift', detectable: false, reason: 'Runtime distribution drift; no static producer', description: 'Inputs diverge from training distribution.' },
   { id: 'P0301', title: 'Hallucination / Confabulation',   description: 'Confidently incorrect outputs.' },
-  { id: 'E0101', title: 'Group Fairness',                  description: 'Outputs disadvantage protected groups.' },
+  { id: 'E0101', title: 'Group Fairness', detectable: false, reason: 'Dataset/outcome fairness; no static producer', description: 'Outputs disadvantage protected groups.' },
 ];
+
+import { isAiContextFinding } from '../ai-context.js';
 
 export function mapFinding(finding) {
   const ids = new Set();
   const cwe = finding.cwe || '';
-  const owasp = finding.owasp || '';
+  const owasp = String(finding.owasp || '').replace(/^(ASI)-(\d+)/i, '$1$2').toUpperCase();
   const cat = finding.category || '';
   const rule = (finding.rule || '').toLowerCase();
   const title = (finding.title || '').toLowerCase();
+  const text = `${rule} ${title}`;
+  const aiCtx = isAiContextFinding(finding);
 
-  if (cat === 'injection' || cat === 'auth' || cat === 'config' || /^CWE-/.test(cwe)) ids.add('S0100');
-  if (cat === 'supply-chain' || cat === 'deps' || owasp === 'ASI04') ids.add('S0200');
-  if (cat === 'secrets' || cat === 'git-history' || cwe === 'CWE-200' || cwe === 'CWE-312' || owasp === 'ASI06') ids.add('S0301');
-  if (/jailbreak|prompt.?inject|bypass/.test(rule + title) || owasp === 'ASI01') ids.add('S0400');
-  if (owasp === 'ASI05' || /poison|tamper|memory/.test(rule + title)) ids.add('P0201');
-  if (/retrieval|vector.?store|rag\b|embedding/.test(rule + title)) ids.add('S0500');
-  if (/halluc|confabul|misinform/.test(rule + title) || owasp === 'ASI10') ids.add('P0301');
-  if (/bias|fairness|discriminat/.test(rule + title)) ids.add('E0101');
+  if ((aiCtx && (cat === 'injection' || cat === 'auth' || cat === 'config' || /^CWE-/.test(cwe))) || owasp === 'ASI05') ids.add('S0100');
+  if ((cat === 'supply-chain' && aiCtx) || (cat === 'deps' && aiCtx) || owasp === 'ASI04') ids.add('S0200');
+  if (aiCtx && (cat === 'secrets' || cat === 'git-history' || cat === 'history' || cwe === 'CWE-200' || cwe === 'CWE-312')) ids.add('S0301');
+  if (/jailbreak|prompt.?inject|bypass/.test(text) || owasp === 'ASI01') ids.add('S0400');
+  if (owasp === 'ASI06' || /poison|tamper|memory/.test(text)) ids.add('P0201');
+  if (/retrieval|vector.?store|rag\b|embedding/.test(text) || owasp === 'ASI06') ids.add('S0500');
+  if (/halluc|confabul|misinform/.test(text) || owasp === 'ASI08' || owasp === 'ASI10') ids.add('P0301');
+  if (/bias|fairness|discriminat/.test(text)) ids.add('E0101');
 
   return [...ids];
 }

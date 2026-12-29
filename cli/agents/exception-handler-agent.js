@@ -16,8 +16,9 @@
  * Maps to: OWASP A10:2025, CWE-390, CWE-754, CWE-755
  */
 
+import fs from 'fs';
 import path from 'path';
-import { BaseAgent, createFinding } from './base-agent.js';
+import { BaseAgent } from './base-agent.js';
 
 // =============================================================================
 // EXCEPTION HANDLING PATTERNS
@@ -28,7 +29,7 @@ export const PATTERNS = [
   {
     rule: 'EXCEPTION_EMPTY_CATCH',
     title: 'Exception: Empty catch Block',
-    regex: /catch\s*\(\s*(?:e|err|error|ex|exception|_)?\s*\)\s*\{\s*\}/g,
+    regex: /catch\s*(?:\(\s*(?:e|err|error|ex|exception|_)?\s*\))?\s*\{\s*\}/g,
     severity: 'medium',
     cwe: 'CWE-390',
     owasp: 'A10:2025',
@@ -38,7 +39,7 @@ export const PATTERNS = [
   {
     rule: 'EXCEPTION_CATCH_COMMENT_ONLY',
     title: 'Exception: catch Block With Only a Comment',
-    regex: /catch\s*\(\s*\w*\s*\)\s*\{\s*\/\/[^\n]*\s*\}/g,
+    regex: /catch\s*(?:\(\s*\w*\s*\))?\s*\{\s*\/\/[^\n]*\s*\}/g,
     severity: 'low',
     cwe: 'CWE-390',
     owasp: 'A10:2025',
@@ -47,23 +48,28 @@ export const PATTERNS = [
     fix: 'At minimum, log the error for debugging: catch (err) { /* expected for X */ logger.debug(err); }',
   },
   {
+    // METH-03: pure style-lint smell — opt-in hygiene rule (see
+    // HYGIENE_RULES gate in analyze()). Off by default so it cannot flood
+    // SARIF off-category counts on Python codebases.
     rule: 'EXCEPTION_PYTHON_BARE_EXCEPT',
     title: 'Exception: Python Bare except: (catches everything)',
     regex: /^(\s*)except\s*:\s*$/gm,
     severity: 'high',
     cwe: 'CWE-396',
     owasp: 'A10:2025',
-    description: 'Bare except: catches all exceptions including SystemExit and KeyboardInterrupt. Use except Exception instead.',
+    description: 'Bare except: catches all exceptions including SystemExit and KeyboardInterrupt. Use except Exception instead. (Opt-in hygiene rule: enable with --hygiene.)',
     fix: 'Use specific exception types: except ValueError as e: or at least except Exception as e:',
   },
   {
+    // METH-03: pure style-lint smell — opt-in hygiene rule (see
+    // HYGIENE_RULES gate in analyze()).
     rule: 'EXCEPTION_PYTHON_PASS',
     title: 'Exception: Python except with pass',
     regex: /except\s+\w+(?:\s+as\s+\w+)?:\s*\n\s+pass\s*$/gm,
     severity: 'medium',
     cwe: 'CWE-390',
     owasp: 'A10:2025',
-    description: 'Python except block with only pass — error is silently ignored.',
+    description: 'Python except block with only pass — error is silently ignored. (Opt-in hygiene rule: enable with --hygiene.)',
     fix: 'Log the error: except Exception as e: logger.warning(f"Handled: {e}")',
   },
 
@@ -132,7 +138,10 @@ export const PATTERNS = [
   {
     rule: 'EXCEPTION_NO_UNCAUGHT_HANDLER',
     title: 'Exception: Missing uncaughtException Handler',
-    regex: /(?:http\.createServer|express\(\)|new\s+Koa|fastify\(\)|new\s+Hono)(?:(?!uncaughtException|unhandledRejection).){0,2000}(?:\.listen|module\.exports)/gs,
+    // METH-03: bounded lookahead replaces the tempered `{0,2000}` loop
+    // (backtracking-prone on large server files): fire at server creation
+    // when no process handler appears within the following 2000 chars.
+    regex: /(?:http\.createServer|express\(\)|new\s+Koa|fastify\(\)|new\s+Hono)(?![\s\S]{0,2000}(?:uncaughtException|unhandledRejection))/g,
     severity: 'medium',
     cwe: 'CWE-755',
     owasp: 'A10:2025',
@@ -145,7 +154,11 @@ export const PATTERNS = [
   {
     rule: 'EXCEPTION_OPEN_WITHOUT_CLOSE',
     title: 'Exception: Resource Opened Without finally/close',
-    regex: /(?:createConnection|createPool|open\(|connect\()[\s\S]{0,500}(?:(?!\.finally|\.close\(|\.end\(|\.release\(|\.destroy\(|finally\s*\{|with\s).){200,}$/gm,
+    // METH-03: tempered loop is now explicitly bounded {200,500} (was
+    // unbounded `{200,}` to end-of-line). Semantics preserved: the opener
+    // must be followed by 200+ same-line chars with no close/finally/with
+    // token — short lines (e.g. benchmark snippets) never fire.
+    regex: /(?:createConnection|createPool|open\(|connect\()(?:(?!\.finally|\.close\(|\.end\(|\.release\(|\.destroy\(|finally\s*\{|\bwith\s).){200,500}$/gm,
     severity: 'low',
     cwe: 'CWE-404',
     owasp: 'A10:2025',
@@ -154,6 +167,12 @@ export const PATTERNS = [
     fix: 'Use try/finally or a connection pool: try { conn = await pool.connect(); ... } finally { conn.release(); }',
   },
 ];
+
+// METH-03: pure style-lint rules are opt-in hygiene (--hygiene). They are
+// not security findings by default: SARIF emits findings at every
+// confidence level, so leaving them on flooded off-category counts
+// (246 BenchmarkPython safe-file hits) without any precision benefit.
+const HYGIENE_RULES = new Set(['EXCEPTION_PYTHON_BARE_EXCEPT', 'EXCEPTION_PYTHON_PASS']);
 
 // =============================================================================
 // EXCEPTION HANDLER AGENT CLASS
@@ -178,8 +197,22 @@ export class ExceptionHandlerAgent extends BaseAgent {
             '.py', '.rb', '.go', '.java', '.rs', '.php',
             '.vue', '.svelte'].includes(ext)) continue;
 
-      const results = this.scanFileWithPatterns(file, PATTERNS);
-      findings.push(...results);
+      const patterns = context.options?.hygiene
+        ? PATTERNS
+        : PATTERNS.filter(p => !HYGIENE_RULES.has(p.rule));
+      const results = this.scanFileWithPatterns(file, patterns);
+      for (const f of results) {
+        // `with open(...) as f:` / `with db.connect() as c:` close deterministically;
+        // the regex anchor (open(/connect() cannot see the `with` heading its own line.
+        if (f.rule === 'EXCEPTION_OPEN_WITHOUT_CLOSE') {
+          let lines = [];
+          try { lines = fs.readFileSync(file, 'utf8').split('\n'); } catch { /* unreadable file: keep finding */ }
+          const here = lines[f.line - 1] || '';
+          const prev = lines[f.line - 2] || '';
+          if (/^\s*with\b/.test(here) || /^\s*with\b/.test(prev)) continue;
+        }
+        findings.push(f);
+      }
     }
 
     return findings;

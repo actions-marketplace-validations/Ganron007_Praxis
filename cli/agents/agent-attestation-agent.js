@@ -19,10 +19,8 @@
  *   - Any file declaring agent versions, integrity hashes, or provenance
  */
 
-import fs from 'fs';
 import path from 'path';
-import { createHash } from 'crypto';
-import { BaseAgent, createFinding, ruleTableLineMask } from './base-agent.js';
+import { BaseAgent, createFinding } from './base-agent.js';
 
 // =============================================================================
 // PATTERNS — detected in source files
@@ -61,7 +59,7 @@ export const PATTERNS = [
     owasp: 'ASI-10',
     confidence: 'high',
     description: 'hermes-agent package version is not pinned — a malicious minor/patch release could modify agent behavior.',
-    fix: 'Pin to exact version: "\"@nousresearch/hermes-agent\": \"1.2.3\""',
+    fix: 'Pin to exact version: "@nousresearch/hermes-agent": "1.2.3"',
   },
 
   // ── Missing integrity fields ────────────────────────────────────────────────
@@ -92,6 +90,9 @@ export const PATTERNS = [
   {
     rule: 'AGENT_NO_AUTHOR_FIELD',
     title: 'Agent manifest: No author/publisher field',
+    // multiline: the anchor spans the opening brace and first key, which in
+    // pretty-printed JSON sit on different lines — per-line exec never matches.
+    multiline: true,
     regex: /^\s*\{\s*"(?:name|id|version)":/m,
     severity: 'low',
     cwe: 'CWE-1059',
@@ -129,6 +130,7 @@ export const PATTERNS = [
   {
     rule: 'AGENT_NO_CHANGELOG_REFERENCE',
     title: 'Agent manifest: No changelog or audit trail reference',
+    multiline: true,
     regex: /^\s*\{\s*(?:(?:"(?:name|id|version|description)":[^}]{0,200})){2,}\}/ms,
     severity: 'low',
     cwe: 'CWE-778',
@@ -174,7 +176,7 @@ function checkManifestFields(filePath, content) {
           severity: 'high',
           file: filePath,
           line: 0,
-          snippet: JSON.stringify(tool).slice(0, 120),
+          matched: JSON.stringify(tool).slice(0, 120),
           cwe: 'CWE-494',
           owasp: 'ASI-10',
           confidence: 'high',
@@ -195,7 +197,7 @@ function checkManifestFields(filePath, content) {
       severity: 'high',
       file: filePath,
       line: 0,
-      snippet: `version: "${version}"`,
+      matched: `version: "${version}"`,
       cwe: 'CWE-1104',
       owasp: 'ASI-10',
       confidence: 'high',
@@ -214,7 +216,7 @@ function checkManifestFields(filePath, content) {
       severity: 'high',
       file: filePath,
       line: 0,
-      snippet: `hermes-agent: "${hermesVersion}"`,
+      matched: `hermes-agent: "${hermesVersion}"`,
       cwe: 'CWE-1104',
       owasp: 'ASI-10',
       confidence: 'high',
@@ -233,7 +235,7 @@ function checkManifestFields(filePath, content) {
       severity: 'medium',
       file: filePath,
       line: 0,
-      snippet: `(top-level keys: ${Object.keys(manifest).join(', ')})`,
+      matched: `(top-level keys: ${Object.keys(manifest).join(', ')})`,
       cwe: 'CWE-345',
       owasp: 'ASI-10',
       confidence: 'high',
@@ -258,7 +260,7 @@ export class AgentAttestationAgent extends BaseAgent {
   shouldRun() { return true; }
 
   async analyze(context) {
-    const { files = [], rootPath } = context;
+    const { files = [] } = context;
     const findings = [];
 
     for (const file of files) {
@@ -272,53 +274,32 @@ export class AgentAttestationAgent extends BaseAgent {
 
       if (!isManifest && !isPackageJson && !isSourceWithLoad) continue;
 
-      let content;
-      try {
-        content = fs.readFileSync(file, 'utf-8');
-      } catch {
-        continue;
-      }
+      const content = this.readFile(file);
+      if (content === null) continue;
 
       // Skip huge source files that are unlikely to contain manifest loading
       if (isSourceWithLoad && content.length > 200_000) continue;
 
-      // Pattern-based checks
-      const lines = content.split('\n');
-      // This lane bypasses scanFileWithPatterns, so honour the documented
-      // suppression comment here too — it was silently ignored before.
-      const ruleTable = ruleTableLineMask(lines);
-      // In a package manifest every `"url"` is npm metadata — bugs, repository,
-      // homepage, funding — pointing at a human, never fetched at runtime, and
-      // npm has no `integrity` field that would pin one. Applying ASI-10 there
-      // reported a high on essentially every published package that declares
-      // `bugs.url`. The rule still applies to agent/manifest configs, which is
-      // where a remote resource is actually loaded.
-      const patterns = isPackageJson
-        ? PATTERNS.filter(p => p.rule !== 'AGENT_NO_INTEGRITY_HASH')
-        : PATTERNS;
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        if (ruleTable && ruleTable.has(i)) continue;
-        if (this.isSuppressed(line)) continue;
-        for (const pattern of patterns) {
-          pattern.regex.lastIndex = 0;
-          if (pattern.regex.test(line)) {
-            findings.push(createFinding({
-              rule: pattern.rule,
-              title: pattern.title,
-              severity: pattern.severity,
-              file,
-              line: i + 1,
-              snippet: line.trim().slice(0, 120),
-              cwe: pattern.cwe,
-              owasp: pattern.owasp,
-              confidence: pattern.confidence || 'medium',
-              description: pattern.description,
-              fix: pattern.fix,
-              category: 'supply-chain',
-            }));
-          }
-        }
+      // METH-03: author/changelog absence patterns run ONLY on real
+      // AI/agent manifests — a generic package.json (or tsconfig/config)
+      // opening with "name" is not an agent manifest and must never
+      // self-certify ASI-10 provenance findings on ordinary Node repos.
+      const isAgentManifestName = MANIFEST_EXTENSIONS.has(ext)
+        && /(?:agent[-_]manifest|agents|hermes\.config|openclaw)/i.test(basename);
+      const patterns = PATTERNS.filter(p => {
+        if (isPackageJson && p.rule === 'AGENT_NO_INTEGRITY_HASH') return false;
+        if ((p.rule === 'AGENT_NO_AUTHOR_FIELD' || p.rule === 'AGENT_NO_CHANGELOG_REFERENCE') && !isAgentManifestName) return false;
+        return true;
+      });
+      // The author/changelog absence patterns fire on the opening brace
+      // alone; suppress them when the field actually exists anywhere in
+      // the file (otherwise every well-formed package.json FP-fires).
+      const hasAuthorField = /"(?:author|publisher|maintainer)"\s*:/.test(content);
+      const hasChangelogField = /"(?:changelog|releaseNotes|auditLog)"\s*:/i.test(content);
+      for (const f of this.scanFileWithPatterns(file, patterns)) {
+        if (f.rule === 'AGENT_NO_AUTHOR_FIELD' && hasAuthorField) continue;
+        if (f.rule === 'AGENT_NO_CHANGELOG_REFERENCE' && hasChangelogField) continue;
+        findings.push(f);
       }
 
       // Structural checks on manifest files

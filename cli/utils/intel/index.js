@@ -112,9 +112,10 @@ export async function runUpdate(options = {}) {
 async function runOne(source, { force, onProgress, args = {} }) {
   onProgress({ source: source.name, status: 'start' });
 
-  // Cache hit?
+  // Cache hit? (An incomplete checkpoint payload is never "fresh" — it
+  // only serves as resume state for the next fetch.)
   const cached = cache.read(source.name);
-  if (!force && cached && cache.isFresh(cached)) {
+  if (!force && cached && cache.isFresh(cached) && cached.payload?.complete !== false) {
     onProgress({ source: source.name, status: 'cached' });
     return {
       name: source.name,
@@ -127,7 +128,21 @@ async function runOne(source, { force, onProgress, args = {} }) {
   }
 
   try {
-    const payload = await source.fetchAll(args);
+    // NVD enrichment is a long sequential crawl: resume from any previous
+    // partial checkpoint, persist periodic checkpoints (short TTL so they
+    // never masquerade as a complete fresh payload), and surface progress.
+    let fetchArgs = args;
+    if (source.name === 'nvd') {
+      fetchArgs = {
+        ...args,
+        existingDetails: cached?.payload?.details || {},
+        onCheckpoint: (checkpoint) => {
+          try { cache.write(source.name, checkpoint, 60_000); } catch { /* checkpoint is best-effort */ }
+        },
+        onProgress: (p) => onProgress({ source: source.name, status: 'progress', message: `enriching CVE details ${p.fetched}/${p.total}` }),
+      };
+    }
+    const payload = await source.fetchAll(fetchArgs);
     if (payload && payload.skipped) {
       // Optional source declined (env var unset, etc.) — record but don't fail.
       cache.write(source.name, payload, source.TTL || 60_000);
@@ -140,8 +155,15 @@ async function runOne(source, { force, onProgress, args = {} }) {
         fetchedAt: new Date().toISOString(),
       };
     }
-    cache.write(source.name, payload, source.TTL || 60_000);
-    onProgress({ source: source.name, status: 'ok' });
+    if (payload && payload.complete === false) {
+      // Partial (e.g. NVD time-box): short TTL so it never masquerades as a
+      // fresh complete payload; resume state is still read next run.
+      cache.write(source.name, payload, 60_000);
+      onProgress({ source: source.name, status: 'partial', message: `enriched ${payload.fetchedCount}/${payload.requestedCount} (partial — re-run intel update to resume)` });
+    } else {
+      cache.write(source.name, payload, source.TTL || 60_000);
+      onProgress({ source: source.name, status: 'ok' });
+    }
     return {
       name: source.name,
       ok: true,
@@ -172,22 +194,22 @@ async function runOne(source, { force, onProgress, args = {} }) {
   }
 }
 
-function collectCves(results) {
+export function collectCves(results) {
+  // Priority order matters: the NVD pass is capped, so exploited CVEs
+  // (KEV) and curated advisories (GHSA) must come before bulk OSV records
+  // or they are crowded out of the enrichment set entirely.
   const cves = new Set();
-  for (const r of results) {
-    if (!r.ok || r.skipped) continue;
-    const p = r.payload;
-    if (r.name === 'kev') {
-      for (const e of p.entries || []) cves.add(e.cve);
-    } else if (r.name === 'osv') {
-      for (const rec of p.records || []) {
-        for (const c of rec.cves || []) cves.add(c);
-      }
-    } else if (r.name === 'ghsa') {
-      for (const a of p.advisories || []) {
-        if (a.cveId) cves.add(a.cveId);
-      }
-    }
+  const byName = new Map(
+    results.filter(r => r.ok && !r.skipped).map(r => [r.name, r.payload]),
+  );
+  for (const e of byName.get('kev')?.entries || []) {
+    if (e.cve) cves.add(e.cve);
+  }
+  for (const a of byName.get('ghsa')?.advisories || []) {
+    if (a.cveId) cves.add(a.cveId);
+  }
+  for (const rec of byName.get('osv')?.records || []) {
+    for (const c of rec.cves || []) cves.add(c);
   }
   return [...cves];
 }
@@ -232,4 +254,4 @@ export const PATHS = {
   get META_PATH() { return metaPath(); },
   SEED_PATH,
 };
-export const sources = { osv, ghsa, kev, epss, nvd, gitleaks, snyk, socket, gitguardian, sonatype, phylum };
+export const sources = { osv, ghsa, kev, epss, nvd, gitleaks, threatpack, snyk, socket, gitguardian, sonatype, phylum };

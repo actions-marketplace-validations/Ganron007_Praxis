@@ -7,14 +7,13 @@
  * and renders everything through Praxis's HTML reporter.
  *
  * USAGE:
- *   praxis team-report                     Read from stdin (pipe Hermes output)
- *   praxis team-report output.txt          Read from file
- *   praxis team-report output.txt --html   Save as HTML
- *   praxis team-report output.txt --json   JSON output
+ *   praxis report team                     Read from stdin (pipe Hermes output)
+ *   praxis report team output.txt          Read from file
+ *   praxis report team output.txt --html   Save as HTML
+ *   praxis report team output.txt --json   JSON output
  */
 
 import fs from 'fs';
-import path from 'path';
 import chalk from 'chalk';
 import * as output from '../utils/output.js';
 import { printBanner } from '../utils/output.js';
@@ -191,7 +190,7 @@ function generateHTML(target, findings, agentSections, synthesis, bullets) {
     severity: b.severity,
     title: b.title,
     location: b.location,
-    remediation: '',
+    fix: '',
   }));
 
   const sevCounts = countBySeverity(allFindings);
@@ -296,7 +295,7 @@ function generateHTML(target, findings, agentSections, synthesis, bullets) {
   ${roadmapHTML}
 
   <div class="footer">
-    Secured by <span class="powered">Praxis</span> · <code>npx praxis-sec red-team .</code>
+    Secured by <span class="powered">Praxis</span> · <code>npx praxis-sec scan ai .</code>
   </div>
 </div>`,
   });
@@ -312,12 +311,13 @@ export async function teamReportCommand(inputFile, options = {}) {
   if (inputFile) {
     if (!fs.existsSync(inputFile)) {
       output.error(`File not found: ${inputFile}`);
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
     raw = fs.readFileSync(inputFile, 'utf-8');
   } else {
-    // Read from stdin
-    raw = fs.readFileSync('/dev/stdin', 'utf-8');
+    // Read from stdin (fd 0 works cross-platform including Windows)
+    raw = fs.readFileSync(0, 'utf-8');
   }
 
   // Clean the input
@@ -334,7 +334,7 @@ export async function teamReportCommand(inputFile, options = {}) {
     severity: b.severity,
     title: b.title,
     location: b.location,
-    remediation: '',
+    fix: '',
   }));
 
   if (options.json) {
@@ -393,6 +393,6 @@ export async function teamReportCommand(inputFile, options = {}) {
   }
 
   console.log();
-  console.log(chalk.gray('  Generate HTML report: ') + chalk.cyan(`praxis team-report ${inputFile || '<file>'} --html report.html`));
+  console.log(chalk.gray('  Generate HTML report: ') + chalk.cyan(`praxis report team ${inputFile || '<file>'} --html report.html`));
   console.log();
 }

@@ -1,0 +1,346 @@
+/* Praxis Web UI layout (UI-01): persistent app shell, drawer, modals, responsive. */
+* { box-sizing: border-box; }
+/* Author display rules (e.g. .pill) would otherwise override the UA
+   [hidden] rule and show elements the app explicitly hid (screenshot catch). */
+[hidden] { display: none !important; }
+
+html, body { height: 100%; }
+body {
+  margin: 0;
+  background: var(--bg-canvas);
+  color: var(--text-body);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+}
+button, input, select { font: inherit; }
+button { color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+#app-shell { display: flex; min-height: 100vh; }
+
+/* ── Sidebar ── */
+#sidebar {
+  width: var(--sidebar-w);
+  flex: 0 0 var(--sidebar-w);
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  padding: var(--sp-4) var(--sp-3);
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  z-index: 40;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: var(--sp-1) var(--sp-1) var(--sp-4);
+  min-width: 0;
+}
+.brand-logo {
+  width: 34px;
+  height: 42px;
+  flex: 0 0 auto;
+  display: block;
+  object-fit: contain;
+  filter: drop-shadow(0 4px 12px rgba(124, 58, 237, 0.4));
+}
+.brand-text { min-width: 0; }
+.brand-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.brand-name {
+  flex: 0 0 auto;
+  font-weight: 800;
+  font-size: 20px;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  background: linear-gradient(90deg, #e879f9 0%, #7c3aed 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.version-pill {
+  flex: 0 0 auto;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 0 7px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.nav-group-label {
+  color: var(--text-dim);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: var(--sp-3) var(--sp-2) var(--sp-1);
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 1px solid transparent;
+  color: var(--text-body);
+  font: inherit;
+  font-size: 13.5px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.nav-item:hover { background: var(--bg-surface-2); color: var(--text-main); }
+.nav-item.active { background: var(--accent-soft); border-color: var(--border-strong); color: var(--text-main); }
+.nav-count { color: var(--text-dim); font-size: 11px; font-variant-numeric: tabular-nums; }
+.sidebar-foot { margin-top: auto; border-top: 1px solid var(--border); padding-top: var(--sp-3); }
+.llm-status {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  padding: 0 var(--sp-2);
+  overflow-wrap: anywhere;
+}
+.llm-status strong { color: var(--text-body); }
+.mode-footer { color: var(--text-dim); font-size: 11px; padding: var(--sp-1) var(--sp-2) 0; }
+
+/* ── Main column + topbar ── */
+#main-col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#topbar {
+  height: var(--topbar-h);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: 0 var(--sp-5);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface);
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  min-width: 0;
+}
+.topbar-logo {
+  display: none;
+  width: 18px;
+  height: 24px;
+  flex: 0 0 auto;
+  object-fit: contain;
+}
+.project-label { color: var(--text-muted); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.topbar-spacer { flex: 1 1 auto; min-width: 0; }
+.field.topbar-select {
+  height: 32px;
+  padding: 0 9px;
+  font-size: 12.5px;
+  line-height: 1.2;
+}
+#project-select { width: 150px; max-width: 190px; }
+#scan-select { width: 160px; max-width: 210px; }
+#topbar .btn {
+  height: 32px;
+  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+#topbar .btn-sm { padding: 0 10px; font-size: 12px; }
+.mode-badge {
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-body);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 0 10px;
+  background: var(--bg-surface-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 190px;
+  flex: 0 1 auto;
+}
+.icon-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: 1px solid var(--border);
+  color: var(--text-body);
+  border-radius: var(--radius-sm);
+  width: 32px;
+  height: 32px;
+  cursor: pointer;
+  font-size: 16px;
+  flex: 0 0 auto;
+}
+
+#view-root { padding: var(--sp-5); max-width: 1280px; width: 100%; margin: 0 auto; min-width: 0; }
+.view-head { display: flex; align-items: baseline; gap: var(--sp-2); flex-wrap: wrap; margin-bottom: var(--sp-4); }
+.view-title { color: var(--text-main); font-size: 20px; font-weight: 700; margin: 0; line-height: 1.25; }
+.view-sub { color: var(--text-muted); font-size: 13px; min-width: 0; }
+
+/* ── Detail drawer (slide-over) ── */
+.drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  height: 100vh;
+  width: min(580px, 94vw);
+  background: var(--bg-surface);
+  border-left: 1px solid var(--border-strong);
+  z-index: 60;
+  overflow-y: auto;
+  padding: var(--sp-5);
+  box-shadow: -12px 0 40px rgba(0, 0, 0, 0.45);
+}
+.drawer[hidden] { display: none; }
+#drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 5, 12, 0.55);
+  z-index: 55;
+}
+#drawer-backdrop[hidden] { display: none; }
+.drawer-head { display: flex; align-items: flex-start; gap: var(--sp-3); margin-bottom: var(--sp-3); }
+.drawer-title {
+  color: var(--text-main);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.35;
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.drawer-head .btn { flex: 0 0 auto; }
+.drawer-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  margin-top: var(--sp-4);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border);
+}
+
+/* ── Modals ── */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 5, 12, 0.72);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: var(--sp-6) var(--sp-3);
+  z-index: 80;
+  overflow-y: auto;
+}
+.modal-card {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  width: min(860px, 96vw);
+  max-height: calc(100vh - 64px);
+  overflow-y: auto;
+  padding: var(--sp-5);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.5);
+}
+.modal-card > .drawer-title { margin-bottom: var(--sp-2); }
+.modal-head { display: flex; align-items: center; gap: var(--sp-3); margin-bottom: var(--sp-2); }
+.modal-head > div { min-width: 0; }
+.modal-head .drawer-title { margin: 0; }
+.modal-brand-mark { width: 28px; height: 36px; flex: 0 0 auto; display: block; object-fit: contain; }
+.modal-eyebrow {
+  color: var(--accent-strong);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  margin-bottom: 2px;
+}
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-top: var(--sp-4);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border);
+}
+
+/* ── Responsive: tablet/mobile slide-out sidebar ── */
+@media (max-width: 900px) {
+  #sidebar {
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    transform: translateX(-100%);
+    transition: transform 160ms ease;
+    box-shadow: 12px 0 40px rgba(0, 0, 0, 0.5);
+  }
+  body.menu-open #sidebar { transform: translateX(0); }
+  #sidebar-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(3, 5, 12, 0.6);
+    z-index: 35;
+    display: none;
+  }
+  body.menu-open #sidebar-backdrop { display: block; }
+  .icon-btn { display: inline-flex; }
+  .topbar-logo { display: block; }
+  #view-root { padding: var(--sp-4) var(--sp-3); }
+  #topbar { padding: 0 10px; gap: 6px; flex-wrap: nowrap; }
+  .project-label { display: none; }
+  .field.topbar-select { padding: 0 6px; font-size: 12px; }
+  #project-select { width: auto; max-width: 150px; flex: 1 1 90px; min-width: 0; }
+  #scan-select { width: auto; max-width: 160px; flex: 1 1 90px; min-width: 0; }
+  #topbar .btn { padding: 0 10px; font-size: 12px; }
+  .mode-badge { padding: 0 8px; font-size: 11px; }
+  .drawer { width: min(560px, 100vw); padding: var(--sp-4); }
+  .modal-card { padding: var(--sp-4); width: min(100%, 96vw); }
+}
+@media (max-width: 560px) {
+  /* At 390px the mode badge squeezed the selects; the sidebar footer still
+     shows the mode, so the topbar badge yields on very small screens. */
+  .mode-badge { display: none; }
+  .topbar-spacer { display: none; }
+  #topbar { gap: 4px; }
+  .field.topbar-select { padding: 0 5px; font-size: 11.5px; }
+  #project-select { flex: 0 0 78px; width: 78px; max-width: 78px; }
+  #scan-select { flex: 1 1 90px; width: auto; max-width: 150px; min-width: 0; }
+  #btn-new-scan { margin-left: auto; }
+  /* Partial-scan pill / Sign-in are rare topbar extras: free the brand mark
+     (and tighten the pill/button) so the selects stay on the single baseline
+     without clipping or overflowing at 390px. */
+  #topbar:has(#partial-pill:not([hidden])) .topbar-logo,
+  #topbar:has(#btn-signin:not([hidden])) .topbar-logo { display: none; }
+  #topbar:has(#partial-pill:not([hidden])) #partial-pill { padding-left: 5px; padding-right: 5px; }
+  #topbar:has(#partial-pill:not([hidden])) #btn-new-scan { padding-left: 8px; padding-right: 8px; }
+  .view-title { font-size: 19px; }
+  .drawer { padding: var(--sp-4) var(--sp-3); }
+  .modal-backdrop { padding: var(--sp-3) var(--sp-2); }
+  .modal-card { padding: var(--sp-4); max-height: calc(100vh - 24px); }
+  .modal-actions { flex-wrap: wrap; }
+  .modal-actions .btn { flex: 1 1 auto; }
+}
+@media (min-width: 901px) {
+  #sidebar-backdrop { display: none; }
+}

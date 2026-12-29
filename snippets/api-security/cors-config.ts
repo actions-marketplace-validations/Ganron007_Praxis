@@ -264,15 +264,13 @@ export default async function handler(request: NextRequest) {
 
   // Handle preflight
   if (request.method === 'OPTIONS') {
-    return new Response(null, {
-      status: 204,
-      headers: {
-        'Access-Control-Allow-Origin': isAllowed ? origin : '',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-        'Access-Control-Max-Age': '86400',
-      },
-    });
+    const preflightHeaders: Record<string, string> = {
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Max-Age': '86400',
+    };
+    if (isAllowed) preflightHeaders['Access-Control-Allow-Origin'] = origin;
+    return new Response(null, { status: 204, headers: preflightHeaders });
   }
 
   // Block non-allowed origins for mutations
@@ -283,13 +281,12 @@ export default async function handler(request: NextRequest) {
   // Your logic here
   const data = { message: 'Hello from the edge!' };
 
-  return new Response(JSON.stringify(data), {
-    headers: {
-      'Content-Type': 'application/json',
-      'Access-Control-Allow-Origin': isAllowed ? origin : '',
-      'Access-Control-Allow-Credentials': 'true',
-    },
-  });
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (isAllowed) {
+    headers['Access-Control-Allow-Origin'] = origin;
+    headers['Access-Control-Allow-Credentials'] = 'true';
+  }
+  return new Response(JSON.stringify(data), { headers });
 }
 `;
 

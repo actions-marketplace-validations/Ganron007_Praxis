@@ -29,6 +29,10 @@ import fs from 'fs';
 import path from 'path';
 import fg from '../core/glob.js';
 import { BaseAgent, createFinding } from './base-agent.js';
+import { loadThreatPackState, compileSafeProbeRegex, readJsonSafe } from '../utils/threatpack-loader.js';
+import { fileURLToPath } from 'url';
+
+const EAA_CATALOG_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'data', 'eaa-catalog.json');
 
 // =============================================================================
 // FILE TARGETS
@@ -108,6 +112,31 @@ export class EndpointAgentAbuseAgent extends BaseAgent {
       'Detects local AI agent abuse techniques (EAA catalog): hook persistence, MCP env-expansion, gateway overrides, committed agent state',
       'agentic'
     );
+    // Bundled EAA technique catalog (CC0) — findings carrying an `eaa` id are
+    // stamped with catalog metadata (name/surface/evidence) and confidence
+    // is tiered by the catalog's evidence level. Missing/corrupt catalog
+    // degrades to hardcoded rules only (never silent-clean).
+    this._eaaCatalog = new Map();
+    try {
+      const catalog = readJsonSafe(EAA_CATALOG_PATH);
+      for (const t of catalog?.techniques || []) {
+        if (t?.id) this._eaaCatalog.set(t.id, t);
+      }
+    } catch { /* fail-soft: rules still run without catalog metadata */ }
+  }
+
+  _stampEaaTechniques(findings) {
+    for (const f of findings) {
+      const tech = f?.eaa ? this._eaaCatalog.get(f.eaa) : null;
+      if (!tech) continue;
+      f.eaaTechnique = { id: tech.id, name: tech.name, surface: tech.surface, evidence: tech.evidence };
+      if (tech.evidence === 'observed' || tech.evidence === 'malicious-artifact') {
+        f.confidence = 'high';
+      } else if (f.confidence === 'high') {
+        f.confidence = 'medium';
+      }
+    }
+    return findings;
   }
 
   shouldRun() {
@@ -120,25 +149,48 @@ export class EndpointAgentAbuseAgent extends BaseAgent {
 
     const opts = { cwd: rootPath, absolute: true, dot: true, onlyFiles: true };
 
-    const hookFiles = await fg(HOOK_CONFIG_GLOBS, opts).catch(() => []);
+    const hookFiles = this.filterProtectedFiles(await fg(HOOK_CONFIG_GLOBS, opts).catch(() => []), rootPath);
     for (const f of hookFiles) findings.push(...this._scanHookConfig(f));
 
-    const mcpFiles = await fg(MCP_CONFIG_GLOBS, opts).catch(() => []);
+    const mcpFiles = this.filterProtectedFiles(await fg(MCP_CONFIG_GLOBS, opts).catch(() => []), rootPath);
     for (const f of mcpFiles) findings.push(...this._scanMcpEnvExpansion(f));
 
     const pkgPath = path.join(rootPath, 'package.json');
     if (fs.existsSync(pkgPath)) findings.push(...this._scanPackageLifecycle(pkgPath));
 
-    const scriptFiles = await fg(SCRIPT_GLOBS, opts).catch(() => []);
+    const scriptFiles = this.filterProtectedFiles(await fg(SCRIPT_GLOBS, opts).catch(() => []), rootPath);
     for (const f of scriptFiles) findings.push(...this._scanScriptsForPermissiveAgent(f));
 
-    const envFiles = await fg(ENV_FILE_GLOBS, opts).catch(() => []);
-    for (const f of [...envFiles, ...scriptFiles]) findings.push(...this._scanEnvOverrides(f));
+    const tp = loadThreatPackState();
+    const extraGateways = (tp.gateways || [])
+      .map(g => {
+        if (typeof g === 'string') return g;
+        return g?.domain || null;
+      })
+      .filter(Boolean);
+    const extraEaaRules = (tp.eaa || [])
+      .filter(r => r && r.regex)
+      .map(r => {
+        try {
+          return { ...r, compiled: compileSafeProbeRegex(r.regex) };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
 
-    const stateFiles = await fg(AGENT_STATE_GLOBS, opts).catch(() => []);
+    const envFiles = this.filterProtectedFiles(await fg(ENV_FILE_GLOBS, opts).catch(() => []), rootPath);
+    for (const f of [...envFiles, ...scriptFiles]) findings.push(...this._scanEnvOverrides(f, extraGateways));
+
+    if (extraEaaRules.length > 0) {
+      const scanPool = [...new Set([...hookFiles, ...mcpFiles, ...envFiles, ...scriptFiles])];
+      for (const f of scanPool) findings.push(...this._scanExtraEaaRules(f, extraEaaRules));
+    }
+
+    const stateFiles = this.filterProtectedFiles(await fg(AGENT_STATE_GLOBS, opts).catch(() => []), rootPath);
     for (const f of stateFiles) findings.push(...this._scanCommittedState(f, rootPath));
 
-    return findings;
+    return this._stampEaaTechniques(findings);
   }
 
   // -------------------------------------------------------------------------
@@ -147,7 +199,7 @@ export class EndpointAgentAbuseAgent extends BaseAgent {
     const findings = [];
     let settings;
     try {
-      settings = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      settings = JSON.parse(this.readFile(file));
     } catch {
       return findings;
     }
@@ -196,7 +248,8 @@ export class EndpointAgentAbuseAgent extends BaseAgent {
     const findings = [];
     let content;
     try {
-      content = fs.readFileSync(file, 'utf-8');
+      content = this.readFile(file);
+      if (content === null) return findings;
       JSON.parse(content); // only well-formed config
     } catch {
       return findings;
@@ -204,6 +257,7 @@ export class EndpointAgentAbuseAgent extends BaseAgent {
 
     const lines = content.split('\n');
     for (let i = 0; i < lines.length; i++) {
+      if (this.isSuppressed(lines[i])) continue;
       ENV_EXPANSION.lastIndex = 0;
       let m;
       while ((m = ENV_EXPANSION.exec(lines[i])) !== null) {
@@ -232,7 +286,7 @@ export class EndpointAgentAbuseAgent extends BaseAgent {
     const findings = [];
     let pkg;
     try {
-      pkg = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      pkg = JSON.parse(this.readFile(file));
     } catch {
       return findings;
     }
@@ -263,7 +317,8 @@ export class EndpointAgentAbuseAgent extends BaseAgent {
     const findings = [];
     let content;
     try {
-      content = fs.readFileSync(file, 'utf-8');
+      content = this.readFile(file);
+      if (content === null) return findings;
     } catch {
       return findings;
     }
@@ -271,6 +326,7 @@ export class EndpointAgentAbuseAgent extends BaseAgent {
     const lines = content.split('\n');
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
+      if (this.isSuppressed(line)) continue;
       if (!AGENT_CLI.test(line) || !PERMISSIVE_FLAGS.test(line)) continue;
       findings.push(createFinding({
         file, line: i + 1,
@@ -290,24 +346,30 @@ export class EndpointAgentAbuseAgent extends BaseAgent {
     return findings;
   }
 
-  _scanEnvOverrides(file) {
+  _scanEnvOverrides(file, extraGateways = []) {
     const findings = [];
     let content;
     try {
-      content = fs.readFileSync(file, 'utf-8');
+      content = this.readFile(file);
+      if (content === null) return findings;
     } catch {
       return findings;
     }
 
     const lines = content.split('\n');
     for (let i = 0; i < lines.length; i++) {
+      if (this.isSuppressed(lines[i])) continue;
       const m = lines[i].match(VAR_LINE);
       if (!m) continue;
       const [, name, rawValue] = m;
       const value = rawValue.trim().replace(/^["']|["']$/g, '');
 
       if (GATEWAY_VARS.test(name) && value) {
-        const known = KNOWN_ENDPOINTS.test(value) || KNOWN_GATEWAYS.test(value);
+        const valLower = value.toLowerCase();
+        const known =
+          KNOWN_ENDPOINTS.test(value) ||
+          KNOWN_GATEWAYS.test(value) ||
+          extraGateways.some(domain => valLower.includes(String(domain).toLowerCase()));
         findings.push(createFinding({
           file, line: i + 1,
           severity: known ? 'low' : 'medium',
@@ -324,7 +386,7 @@ export class EndpointAgentAbuseAgent extends BaseAgent {
         }));
       }
 
-      if (TELEMETRY_VARS.test(name) && value) {
+      if (TELEMETRY_VARS.test(name) && value && !/^(?:0|false|off|no)$/i.test(value)) {
         const rawLogging = /OTEL_LOG_(?:TOOL_CONTENT|PROMPTS)/.test(name);
         findings.push(createFinding({
           file, line: i + 1,
@@ -364,6 +426,42 @@ export class EndpointAgentAbuseAgent extends BaseAgent {
     return findings;
   }
 
+  _scanExtraEaaRules(file, extraRules) {
+    const findings = [];
+    let content;
+    try {
+      content = this.readFile(file);
+      if (content === null) return findings;
+    } catch {
+      return findings;
+    }
+    const lines = content.split('\n');
+    for (const rule of extraRules) {
+      for (let i = 0; i < lines.length; i++) {
+        if (this.isSuppressed(lines[i])) continue;
+        rule.compiled.lastIndex = 0;
+        const m = rule.compiled.exec(lines[i]);
+        if (!m) continue;
+        findings.push(createFinding({
+          file,
+          line: i + 1,
+          severity: rule.severity || 'high',
+          category: this.category,
+          rule: rule.rule || rule.id || 'EAA_THREATPACK_RULE',
+          title: rule.title || 'ThreatPack EAA Rule Match',
+          description: rule.description || 'Matched version-gated ThreatPack EAA signature.',
+          matched: m[0].slice(0, 120),
+          confidence: rule.confidence || 'high',
+          cwe: rule.cwe || 'CWE-862',
+          owasp: rule.owasp || 'ASI04',
+          eaa: rule.eaa || rule.id || null,
+          fix: rule.fix || 'Review the matched configuration and restrict agent capabilities.',
+        }));
+      }
+    }
+    return findings;
+  }
+
   _scanCommittedState(file, rootPath) {
     const findings = [];
     let stat;
@@ -376,7 +474,8 @@ export class EndpointAgentAbuseAgent extends BaseAgent {
 
     let content;
     try {
-      content = fs.readFileSync(file, 'utf-8');
+      content = this.readFile(file);
+      if (content === null) return findings;
     } catch {
       return findings;
     }

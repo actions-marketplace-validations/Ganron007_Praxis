@@ -15,45 +15,38 @@
 import fs from 'fs';
 import path from 'path';
 import { renderFindingsSARIF } from '../core/output/sarif.js';
+import { render as renderOutput } from '../core/output/index.js';
+import { discoverProjectFiles, scanFileSecrets, compileExtraSecretPatterns } from '../core/scanner.js';
+import { ThreatIntel } from '../utils/threat-intel.js';
 import chalk from 'chalk';
 import ora from 'ora';
 import { displayPath } from '../core/paths.js';
 import { validateDir } from '../core/fs.js';
-import fg from '../core/glob.js';
-import { buildOrchestrator, buildOrchestratorAsync } from '../agents/index.js';
+import { buildOrchestratorAsync } from '../agents/index.js';
 import { LegalRiskAgent } from '../agents/legal-risk-agent.js';
+import { runWholeFileReview } from '../agents/llm-arch-reviewer.js';
 import { ScoringEngine } from '../agents/scoring-engine.js';
 import { PolicyEngine } from '../agents/policy-engine.js';
 import { HTMLReporter } from '../agents/html-reporter.js';
-import { SBOMGenerator } from '../agents/sbom-generator.js';
 import { autoDetectProvider } from '../providers/llm-provider.js';
 import { runDepsAudit } from './deps.js';
-import {
-  SECRET_PATTERNS,
-  SECURITY_PATTERNS,
-  SKIP_DIRS,
-  SKIP_EXTENSIONS,
-  SKIP_FILENAMES,
-  MAX_FILE_SIZE,
-  loadGitignorePatterns
-} from '../utils/patterns.js';
-import { isHighEntropyMatch, getConfidence, isDocumentedSecretExample } from '../utils/entropy.js';
+import { SECRET_PATTERNS } from '../utils/patterns.js';
 import { printBanner } from '../utils/output.js';
 import { CacheManager } from '../utils/cache-manager.js';
 import { filterBaseline } from './baseline.js';
 import { SecurityMemory } from '../utils/security-memory.js';
 import { ScanPlaybook } from '../utils/scan-playbook.js';
-import { generatePDF, generatePrintHTML, isChromeAvailable } from '../utils/pdf-generator.js';
+import { generatePDF, generatePrintHTML } from '../utils/pdf-generator.js';
 import { SecretsVerifier } from '../utils/secrets-verifier.js';
 import { applyInlineAnnotations } from './autofix.js';
 import { buildScanFingerprint } from '../utils/scan-fingerprint.js';
 import { isGitUrl, cloneGitRepo, redactGitUrl } from '../core/git-clone.js';
+import { resolveScanDirs, resolveReportFilePath } from '../core/results-dir.js';
+import { redactFinding } from '../core/output/redact.js';
 
 // =============================================================================
 // CONSTANTS
 // =============================================================================
-
-const ALL_PATTERNS = [...SECRET_PATTERNS, ...SECURITY_PATTERNS];
 
 const SEV_ORDER = ['critical', 'high', 'medium', 'low'];
 
@@ -84,6 +77,247 @@ const EFFORT_MAP = {
 // =============================================================================
 // MAIN COMMAND
 // =============================================================================
+
+// ── Extracted audit phases (CODE-01 decomposition; verbatim moves) ──────────
+async function runSecretPhase({ absolutePath, cache, cacheData, options, machineOutput, scanErrors }) {
+  let allFiles = [];
+  let cacheDiff = null;
+  // ── Phase 1: Secret Scan ──────────────────────────────────────────────────
+  const secretSpinner = machineOutput ? null : ora({ text: chalk.white('[Phase 1/4] Scanning for secrets...'), color: 'cyan' }).start();
+  let secretFindings = [];
+  let filesScanned = 0;
+
+  try {
+    allFiles = await findFiles(absolutePath, { excludeTests: Boolean(options.excludeTests) });
+    filesScanned = allFiles.length;
+
+    // Determine which files need scanning (incremental if cache exists)
+    let filesToScan = allFiles;
+    let cachedSecretFindings = [];
+
+    if (cacheData) {
+      cacheDiff = cache.diff(allFiles);
+      filesToScan = cacheDiff.changedFiles;
+      // Reuse cached findings for unchanged files (secrets only)
+      cachedSecretFindings = cacheDiff.cachedFindings.filter(
+        f => f.category === 'secrets' || f.category === 'secret'
+      );
+    }
+
+    for (const file of filesToScan) {
+      const fileResults = scanFileForSecrets(file);
+      for (const f of fileResults) {
+        secretFindings.push({
+          // Normalised here so secret findings render like agent findings,
+          // but `source` keeps provenance so reports/UI can separate them.
+          source: 'Secret Scanner',
+          file: displayPath(file, absolutePath),
+          line: f.line,
+          column: f.column,
+          severity: f.severity,
+          category: f.category || 'secrets',
+          rule: f.patternName,
+          title: f.patternName.replace(/_/g, ' '),
+          description: f.description,
+          matched: f.matched,
+          confidence: f.confidence,
+          evidenceTier: f.evidenceTier || 'proven',
+          fix: file.match(/\.env(\..*)?$/)
+            ? `Ensure .env is in .gitignore and use a secrets manager for production`
+            : `Move to environment variable or secrets manager`,
+        });
+      }
+    }
+
+    // Downgrade .env findings if the file is gitignored (properly managed)
+    const gitignoreContent = (() => {
+      try { return fs.readFileSync(path.join(absolutePath, '.gitignore'), 'utf-8'); } catch { return ''; }
+    })();
+    const envIsGitignored = gitignoreContent.split('\n')
+      .map(l => l.trim())
+      .some(l => /^\.env(\s|$)/.test(l) || l === '*.env' || l === '.env*' || l === '.env.local' || l === '.env.production');
+
+    if (envIsGitignored) {
+      for (const f of secretFindings) {
+        if (f.file.match(/\.env(\..*)?$/) && !f.file.includes('node_modules')) {
+          f.severity = 'low';
+          f.confidence = 'low';
+          f.fix = 'Already gitignored — ensure secrets manager is used for production deploys';
+        }
+      }
+    }
+
+    // Downgrade secrets in test files (intentional test fixtures)
+    const TEST_PATH = /(?:__tests__|\.test\.|\.spec\.|(?:^|\/)(?:tests?|fixtures?)\/)/i;
+    for (const f of secretFindings) {
+      if (TEST_PATH.test(f.file)) {
+        f.confidence = 'low';
+      }
+    }
+
+    // Merge with cached findings for unchanged files
+    secretFindings = [...secretFindings, ...cachedSecretFindings];
+    for (const f of secretFindings) {
+      if (f && !f.source) f.source = 'Secret Scanner';
+      if (f && !f.evidenceTier) f.evidenceTier = 'proven';
+    }
+
+    const cacheNote = cacheDiff && cacheDiff.changedFiles.length < allFiles.length
+      ? ` (${cacheDiff.changedFiles.length} changed, ${cacheDiff.unchangedCount} cached)`
+      : '';
+
+    if (secretSpinner) secretSpinner.succeed(
+      secretFindings.length === 0
+        ? chalk.green(`[Phase 1/4] Secrets: clean${cacheNote}`)
+        : chalk.red(`[Phase 1/4] Secrets: ${secretFindings.length} found${cacheNote}`)
+    );
+  } catch (err) {
+    scanErrors.push({ phase: 'secrets', message: err.message });
+    if (secretSpinner) secretSpinner.fail(chalk.red(`[Phase 1/4] Secret scan failed: ${err.message}`));
+  }
+  return { secretFindings, allFiles, filesScanned, cacheDiff };
+}
+
+async function runDependencyPhase({ absolutePath, options, machineOutput, scanErrors }) {
+  // ── Phase 3: Dependency Audit ─────────────────────────────────────────────
+  let depVulns = [];
+  let dependencyAudit = options.deps === false ? 'skipped' : 'not-applicable';
+  if (options.deps !== false) {
+    const depSpinner = machineOutput ? null : ora({ text: chalk.white('[Phase 3/4] Auditing dependencies...'), color: 'cyan' }).start();
+    try {
+      const depResult = await runDepsAudit(absolutePath);
+      depVulns = depResult.vulns || [];
+      dependencyAudit = depResult.error ? 'failed' : (depResult.pm ? 'complete' : 'not-applicable');
+      if (depResult.error) {
+        scanErrors.push({ phase: 'dependencies', message: depResult.error });
+        if (depSpinner) depSpinner.fail(chalk.red('[Phase 3/4] Dependency audit incomplete'));
+      } else if (depSpinner) depSpinner.succeed(
+        depVulns.length === 0
+          ? chalk.green('[Phase 3/4] Dependencies: clean')
+          : chalk.red(`[Phase 3/4] Dependencies: ${depVulns.length} CVE(s)`)
+      );
+    } catch (err) {
+      dependencyAudit = 'failed';
+      scanErrors.push({ phase: 'dependencies', message: err.message });
+      if (depSpinner) depSpinner.fail(chalk.red('[Phase 3/4] Dependency audit incomplete'));
+    }
+  } else if (!machineOutput) {
+    console.log(chalk.gray('  [Phase 3/4] Dependencies: skipped (--no-deps)'));
+  }
+  return { depVulns, dependencyAudit };
+}
+
+async function runLegalPhase({ absolutePath, allFiles, options, machineOutput, scanErrors }) {
+  // ── Phase 3b: Legal Risk Scan (opt-in) ───────────────────────────────────
+  let legalFindings = [];
+  if (options.includeLegal) {
+    const legalSpinner = machineOutput ? null : ora({ text: chalk.white('[Phase 3b] Legal risk scan…'), color: 'cyan' }).start();
+    try {
+      const legalAgent = new LegalRiskAgent();
+      legalFindings = await legalAgent.analyze({ rootPath: absolutePath, files: allFiles });
+      if (legalSpinner) legalSpinner.succeed(
+        legalFindings.length === 0
+          ? chalk.green('[Phase 3b] Legal: clean')
+          : chalk.yellow(`[Phase 3b] Legal: ${legalFindings.length} finding(s)`)
+      );
+    } catch (err) {
+      scanErrors.push({ phase: 'legal', message: err.message });
+      if (legalSpinner) legalSpinner.fail(chalk.red('[Phase 3b] Legal scan incomplete'));
+    }
+  }
+  return { legalFindings };
+}
+
+function emitAuditOutputs({ options, machineOutput, filteredFindings, depVulns, scoreResult, recon, remediationPlan, absolutePath, filesScanned, jsonPayloadString, reportsDir, gitClone, agentResults }) {
+  if (options.csv) {
+    outputCSV(filteredFindings, depVulns, scoreResult, absolutePath);
+  } else if (options.md) {
+    outputMarkdown(scoreResult, filteredFindings, depVulns, remediationPlan, absolutePath);
+  } else if (options.json) {
+    console.log(jsonPayloadString);
+  } else if (options.sarif) {
+    outputSARIF(filteredFindings, absolutePath);
+  } else {
+    printReport(scoreResult, filteredFindings, depVulns, recon, remediationPlan, absolutePath, filesScanned);
+  }
+
+  // ── HTML Report — always on for human output, or when --html / --out-dir is explicit ──
+  const explicitHtml = typeof options.html === 'string' || options.html === true;
+  const explicitOutDir = Boolean(options.outDir || options.resultsDir);
+  if (explicitHtml || explicitOutDir || (!options.json && !options.sarif && !options.csv && !options.md)) {
+    const rawHtmlOpt = typeof options.html === 'string' ? options.html : null;
+    const htmlPath = rawHtmlOpt
+      ? (explicitOutDir ? resolveReportFilePath(reportsDir, rawHtmlOpt) : rawHtmlOpt)
+      : path.join(reportsDir, 'praxis-report.html');
+    fs.mkdirSync(path.dirname(path.resolve(htmlPath)), { recursive: true });
+    const reporter = new HTMLReporter();
+    if (gitClone) scoreResult.displayName = gitClone.repoName;
+    reporter.generateToFile(scoreResult, filteredFindings, recon, absolutePath, htmlPath, agentResults, filesScanned);
+
+    // If --html-dir or --suite specified, also generate granular multi-page report suite
+    if (options.htmlDir || options['html-dir'] || options.suite) {
+      const rawSuite = options.htmlDir || options['html-dir'] || options.suite;
+      const suiteDir = typeof rawSuite === 'string'
+        ? (explicitOutDir ? resolveReportFilePath(reportsDir, rawSuite) : rawSuite)
+        : path.join(reportsDir, 'report');
+      fs.mkdirSync(path.resolve(suiteDir), { recursive: true });
+      reporter.generateReportSuite(scoreResult, filteredFindings, depVulns, recon, remediationPlan, absolutePath, suiteDir, agentResults, filesScanned);
+    }
+
+    // Keep stdout pure JSON/SARIF when combined with machine output
+    const note = machineOutput ? console.error : console.log;
+    note();
+    note(chalk.cyan(`  Full report: ${chalk.white.bold(htmlPath)}`));
+    note(chalk.gray(`  Results dir: ${reportsDir}`));
+
+    // PDF export
+    if (options.pdf) {
+      const rawPdfOpt = typeof options.pdf === 'string' ? options.pdf : null;
+      const pdfPath = rawPdfOpt
+        ? (explicitOutDir ? resolveReportFilePath(reportsDir, rawPdfOpt) : rawPdfOpt)
+        : path.join(reportsDir, 'praxis-report.pdf');
+      const result = generatePDF(path.resolve(htmlPath), path.resolve(pdfPath));
+      if (result) {
+        note(chalk.cyan(`  PDF report:  ${chalk.white.bold(pdfPath)}`));
+      } else {
+        // Fallback: print-optimized HTML
+        const fallbackPath = pdfPath.replace(/\.pdf$/, '.print.html');
+        generatePrintHTML(path.resolve(htmlPath), path.resolve(fallbackPath));
+        note(chalk.yellow(`  Chrome not found — saved print-optimized HTML: ${fallbackPath}`));
+        note(chalk.gray('  Open in a browser and Print → Save as PDF'));
+      }
+    }
+  }
+}
+
+function resolveExitCode({ scanComplete, verificationComplete, options, machineOutput, scoreResult, absolutePath }) {
+  if (!scanComplete || !verificationComplete) return 1;
+  if (scanComplete && verificationComplete && options.failBelow !== undefined) {
+    let threshold;
+    if (options.failBelow === 'baseline') {
+      // Read baseline score from .praxis/hermes-baseline.json
+      const baselinePath = path.join(absolutePath, '.praxis', 'hermes-baseline.json');
+      try {
+        const baseline = JSON.parse(fs.readFileSync(baselinePath, 'utf-8'));
+        threshold = baseline.score || 0;
+        if (!machineOutput) {
+          console.log(chalk.gray(`  Baseline threshold: ${threshold}/100 (from ${baselinePath})`));
+        }
+      } catch {
+        if (!machineOutput) {
+          console.log(chalk.yellow(`  Warning: could not read baseline — using score 0 as threshold`));
+        }
+        threshold = 0;
+      }
+    } else {
+      const parsed = parseInt(options.failBelow, 10);
+      threshold = Number.isNaN(parsed) ? 75 : parsed;
+    }
+    return scoreResult.score >= threshold ? 0 : 1;
+  }
+  return undefined;
+}
+
 
 export async function auditCommand(targetPath = '.', options = {}) {
   const machineOutput = options.json || options.sarif || options.csv || options.md;
@@ -121,6 +355,17 @@ export async function auditCommand(targetPath = '.', options = {}) {
       return;
     }
 
+    let scanDirs;
+    try {
+      const explicitOutDir = options.outDir || options.resultsDir || null;
+      scanDirs = resolveScanDirs(gitClone ? redactGitUrl(targetPath) : absolutePath, explicitOutDir);
+    } catch (err) {
+      console.error(chalk.red(`  Invalid report output directory: ${err.message}`));
+      process.exitCode = 1;
+      return;
+    }
+    const { stateDir, reportsDir } = scanDirs;
+
     if (!machineOutput && !gitClone) {
       printBanner();
     }
@@ -129,99 +374,17 @@ export async function auditCommand(targetPath = '.', options = {}) {
   // --deep forces a fresh scan so taint analysis covers every finding,
   // not just the ones from files changed since the last cached run.
   const useCache = options.cache !== false && !options.deep;
-  const cache = new CacheManager(absolutePath);
+  const cache = new CacheManager(absolutePath, { stateDir });
   let cacheData = useCache ? cache.load() : null;
   let cacheDiff = null;
   let allFiles = [];
   const scanErrors = [];
 
-  // ── Phase 1: Secret Scan ──────────────────────────────────────────────────
-  const secretSpinner = machineOutput ? null : ora({ text: chalk.white('[Phase 1/4] Scanning for secrets...'), color: 'cyan' }).start();
-  let secretFindings = [];
-  let filesScanned = 0;
-
-  try {
-    allFiles = await findFiles(absolutePath);
-    filesScanned = allFiles.length;
-
-    // Determine which files need scanning (incremental if cache exists)
-    let filesToScan = allFiles;
-    let cachedSecretFindings = [];
-
-    if (cacheData) {
-      cacheDiff = cache.diff(allFiles);
-      filesToScan = cacheDiff.changedFiles;
-      // Reuse cached findings for unchanged files (secrets only)
-      cachedSecretFindings = cacheDiff.cachedFindings.filter(
-        f => f.category === 'secrets' || f.category === 'secret'
-      );
-    }
-
-    for (const file of filesToScan) {
-      const fileResults = scanFileForSecrets(file);
-      for (const f of fileResults) {
-        secretFindings.push({
-          // Normalised here so secret findings are indistinguishable from agent
-          // findings by the time anything renders them.
-          file: displayPath(file, absolutePath),
-          line: f.line,
-          column: f.column,
-          severity: f.severity,
-          category: f.category || 'secrets',
-          rule: f.patternName,
-          title: f.patternName.replace(/_/g, ' '),
-          description: f.description,
-          matched: f.matched,
-          confidence: f.confidence,
-          fix: file.match(/\.env(\..*)?$/)
-            ? `Ensure .env is in .gitignore and use a secrets manager for production`
-            : `Move to environment variable or secrets manager`,
-        });
-      }
-    }
-
-    // Downgrade .env findings if the file is gitignored (properly managed)
-    const gitignoreContent = (() => {
-      try { return fs.readFileSync(path.join(absolutePath, '.gitignore'), 'utf-8'); } catch { return ''; }
-    })();
-    const envIsGitignored = gitignoreContent.split('\n')
-      .map(l => l.trim())
-      .some(l => /^\.env(\s|$)/.test(l) || l === '*.env' || l === '.env*' || l === '.env.local' || l === '.env.production');
-
-    if (envIsGitignored) {
-      for (const f of secretFindings) {
-        if (f.file.match(/\.env(\..*)?$/) && !f.file.includes('node_modules')) {
-          f.severity = 'low';
-          f.confidence = 'low';
-          f.fix = 'Already gitignored — ensure secrets manager is used for production deploys';
-        }
-      }
-    }
-
-    // Downgrade secrets in test files (intentional test fixtures)
-    const TEST_PATH = /(?:__tests__|\.test\.|\.spec\.|\/test\/|\/tests\/|\/fixtures?\/)/i;
-    for (const f of secretFindings) {
-      if (TEST_PATH.test(f.file)) {
-        f.confidence = 'low';
-      }
-    }
-
-    // Merge with cached findings for unchanged files
-    secretFindings = [...secretFindings, ...cachedSecretFindings];
-
-    const cacheNote = cacheDiff && cacheDiff.changedFiles.length < allFiles.length
-      ? ` (${cacheDiff.changedFiles.length} changed, ${cacheDiff.unchangedCount} cached)`
-      : '';
-
-    if (secretSpinner) secretSpinner.succeed(
-      secretFindings.length === 0
-        ? chalk.green(`[Phase 1/4] Secrets: clean${cacheNote}`)
-        : chalk.red(`[Phase 1/4] Secrets: ${secretFindings.length} found${cacheNote}`)
-    );
-  } catch (err) {
-    scanErrors.push({ phase: 'secrets', message: err.message });
-    if (secretSpinner) secretSpinner.fail(chalk.red(`[Phase 1/4] Secret scan failed: ${err.message}`));
-  }
+  const phase1 = await runSecretPhase({ absolutePath, cache, cacheData, options, machineOutput, scanErrors });
+  const secretFindings = phase1.secretFindings;
+  const filesScanned = phase1.filesScanned;
+  allFiles = phase1.allFiles;
+  cacheDiff = phase1.cacheDiff;
 
   // ── Phase 2: Agent Scan ───────────────────────────────────────────────────
   const orchestrator = await buildOrchestratorAsync(absolutePath, { quiet: true, trustPlugins: !gitClone && options.trustPlugins === true });
@@ -234,23 +397,32 @@ export async function auditCommand(targetPath = '.', options = {}) {
     );
   }
 
-  const registeredAgentCount = orchestrator.agents?.length || 15;
+  const registeredAgentCount = orchestrator.agents?.length || 28;
   const agentSpinner = machineOutput ? null : ora({ text: chalk.white(`[Phase 2/4] Running ${registeredAgentCount} security agents...`), color: 'cyan' }).start();
   let agentFindings = [];
   let recon = null;
   let agentResults = [];
+  let skippedAgents = [];
 
   try {
     // Suppress individual agent spinners by using quiet mode
     // Pass changedFiles for incremental scanning if cache is valid
-    const orchestratorOpts = { quiet: true, timeout: options.timeout };
+    const orchestratorOpts = {
+      quiet: true,
+      timeout: options.timeout,
+      excludeTests: Boolean(options.excludeTests),
+      isRemoteClone: Boolean(gitClone),
+    };
     if (options.deep) orchestratorOpts.deep = true;
+    if (options.cache !== false) orchestratorOpts.llmCache = cache;
+    if (options.noAi || options.ai === false) orchestratorOpts.noAi = true;
     if (options.local) orchestratorOpts.local = true;
     if (options.model) orchestratorOpts.model = options.model;
     if (options.provider) orchestratorOpts.provider = options.provider;
     if (options.baseUrl) orchestratorOpts.baseUrl = options.baseUrl;
     if (options.budget) orchestratorOpts.budget = options.budget;
     if (options.verbose) orchestratorOpts.verbose = true;
+    if (options.hygiene) orchestratorOpts.hygiene = true;
     // Deliberately NOT passing `changedFiles` to the orchestrator.
     //
     // BaseAgent.getFilesToScan() returns `context.changedFiles || context.files`,
@@ -270,6 +442,7 @@ export async function auditCommand(targetPath = '.', options = {}) {
     recon = results.recon;
     agentFindings = results.findings;
     agentResults = results.agentResults;
+    skippedAgents = results.skippedAgents || [];
     for (const agent of agentResults.filter(agent => !agent.success)) {
       scanErrors.push({ phase: 'agents', message: `${agent.agent}: ${agent.error || 'scan failed'}` });
     }
@@ -286,49 +459,12 @@ export async function auditCommand(targetPath = '.', options = {}) {
     if (agentSpinner) agentSpinner.fail(chalk.red(`[Phase 2/4] Agent scan failed: ${err.message}`));
   }
 
-  // ── Phase 3: Dependency Audit ─────────────────────────────────────────────
-  let depVulns = [];
-  let dependencyAudit = options.deps === false ? 'skipped' : 'not-applicable';
-  if (options.deps !== false) {
-    const depSpinner = machineOutput ? null : ora({ text: chalk.white('[Phase 3/4] Auditing dependencies...'), color: 'cyan' }).start();
-    try {
-      const depResult = await runDepsAudit(absolutePath);
-      depVulns = depResult.vulns || [];
-      dependencyAudit = depResult.error ? 'failed' : (depResult.pm ? 'complete' : 'not-applicable');
-      if (depResult.error) {
-        scanErrors.push({ phase: 'dependencies', message: depResult.error });
-        if (depSpinner) depSpinner.fail(chalk.red('[Phase 3/4] Dependency audit incomplete'));
-      } else if (depSpinner) depSpinner.succeed(
-        depVulns.length === 0
-          ? chalk.green('[Phase 3/4] Dependencies: clean')
-          : chalk.red(`[Phase 3/4] Dependencies: ${depVulns.length} CVE(s)`)
-      );
-    } catch (err) {
-      dependencyAudit = 'failed';
-      scanErrors.push({ phase: 'dependencies', message: err.message });
-      if (depSpinner) depSpinner.fail(chalk.red('[Phase 3/4] Dependency audit incomplete'));
-    }
-  } else if (!machineOutput) {
-    console.log(chalk.gray('  [Phase 3/4] Dependencies: skipped (--no-deps)'));
-  }
+  let depVulns;
+  let dependencyAudit;
+  ({ depVulns, dependencyAudit } = await runDependencyPhase({ absolutePath, options, machineOutput, scanErrors }));
 
-  // ── Phase 3b: Legal Risk Scan (opt-in) ───────────────────────────────────
-  let legalFindings = [];
-  if (options.includeLegal) {
-    const legalSpinner = machineOutput ? null : ora({ text: chalk.white('[Phase 3b] Legal risk scan…'), color: 'cyan' }).start();
-    try {
-      const legalAgent = new LegalRiskAgent();
-      legalFindings = await legalAgent.analyze({ rootPath: absolutePath, files: allFiles });
-      if (legalSpinner) legalSpinner.succeed(
-        legalFindings.length === 0
-          ? chalk.green('[Phase 3b] Legal: clean')
-          : chalk.yellow(`[Phase 3b] Legal: ${legalFindings.length} finding(s)`)
-      );
-    } catch (err) {
-      scanErrors.push({ phase: 'legal', message: err.message });
-      if (legalSpinner) legalSpinner.fail(chalk.red('[Phase 3b] Legal scan incomplete'));
-    }
-  }
+  let legalFindings;
+  ({ legalFindings } = await runLegalPhase({ absolutePath, allFiles, options, machineOutput, scanErrors }));
 
   // ── Phase 4: Merge, Score, and Build Plan ─────────────────────────────────
   const scoreSpinner = machineOutput ? null : ora({ text: chalk.white('[Phase 4/4] Computing security score...'), color: 'cyan' }).start();
@@ -350,16 +486,10 @@ export async function auditCommand(targetPath = '.', options = {}) {
   }
 
   // ── Security Memory Filter ──────────────────────────────────────────────
-  // Auto-learn false positives from deep analysis results, then suppress
-  // any finding that memory recognises from a previous scan.
-  const secMemory = new SecurityMemory(absolutePath);
-  if (options.deep) {
-    // After deep analysis ran, learn any new false positives
-    const newFPs = secMemory.learnFromAnalysis(filteredFindings);
-    if (newFPs > 0 && !machineOutput) {
-      console.log(chalk.gray(`  Memory: ${newFPs} new false positive(s) learned and will be suppressed in future scans`));
-    }
-  }
+  // Filter previously-confirmed false positives before classification. Learning
+  // from the current run's DeepAnalyzer results happens AFTER aiSuppressedFindings
+  // accounting below so --deep suppressions are counted honestly and honor --keep-ai-fp.
+  const secMemory = new SecurityMemory(absolutePath, { stateDir });
   const { kept: memFiltered, suppressedCount: memSuppressed } = secMemory.filter(filteredFindings);
   filteredFindings = memFiltered;
   if (memSuppressed > 0 && !machineOutput) {
@@ -369,53 +499,62 @@ export async function auditCommand(targetPath = '.', options = {}) {
   // Count suppressions (praxis-ignore comments)
   const suppressions = countSuppressions(allFiles);
 
-  // Score
-  const scoringEngine = new ScoringEngine();
-  const scoreResult = scoringEngine.compute(filteredFindings, depVulns);
-  const scanComplete = scanErrors.length === 0;
-  scoreResult.scanComplete = scanComplete;
-  scoreResult.scanErrors = scanErrors;
-  scoreResult.dependencyAudit = dependencyAudit;
-  if (!scanComplete) {
-    console.error('[praxis] Scan incomplete; the score reflects only available results.');
-    for (const error of scanErrors) console.error(`[praxis] ${error.phase}: ${error.message}`);
-  }
-  // Round score to 1 decimal place to avoid floating-point noise (e.g., 63.300000000000004)
-  scoreResult.score = Math.round(scoreResult.score * 10) / 10;
-  if (scanComplete) scoringEngine.saveToHistory(absolutePath, scoreResult, suppressions);
+  // ── AI Classification & False-Positive Filtering (runs BEFORE scoring & SARIF) ──
+  let aiSuppressedFindings = [];
+  let aiStats = {
+    mode: (options.ai === false || options.noAi) ? 'no-ai' : 'local-only',
+    provider: null,
+    evaluatedCount: 0,
+    cachedCount: 0,
+    suppressedFalsePositiveCount: 0,
+    advisoryFalsePositiveCount: 0,
+    memorySuppressedCount: memSuppressed,
+    skippedDueToLimit: 0,
+  };
 
-  // Score and filtered findings must exist before the best-effort playbook update.
-  try {
-    if (scanComplete) {
-      const playbook = new ScanPlaybook(absolutePath);
-      const suppressedRules = secMemory.list().map(entry => entry.rule).filter(Boolean);
-      playbook.update(recon, { score: scoreResult.score, grade: scoreResult.grade?.letter || scoreResult.grade, totalFindings: filteredFindings.length }, filteredFindings, suppressedRules);
-    }
-  } catch { /* non-fatal */ }
-
-  const gradeColor = scoreResult.score >= 75 ? chalk.green.bold : scoreResult.score >= 60 ? chalk.yellow.bold : chalk.red.bold;
-  if (scoreSpinner) scoreSpinner.succeed(
-    chalk.white('[Phase 4/4] Score: ') + gradeColor(`${scoreResult.score}/100 ${scoreResult.grade.letter}`)
-  );
-
-  // ── AI Classification (optional, with LLM cache) ───────────────────────
   if (options.ai !== false && !options.noAi) {
     const provider = autoDetectProvider(absolutePath, {
       provider:   options.provider,
       baseUrl:    options.baseUrl,
       model:      options.model,
+      local:      options.local,
       think:      options.think || false,
     });
-    if (provider && filteredFindings.length > 0 && filteredFindings.length <= 50) {
+    if (provider && options.review) {
+      const reviewSpinner = machineOutput ? null : ora({ text: `LLM whole-file architectural review (${provider.name})...`, color: 'cyan' }).start();
+      const reviewRes = await runWholeFileReview({
+        files: allFiles,
+        rootPath: absolutePath,
+        provider,
+        maxFiles: options.reviewLimit || 6,
+        budgetCents: options.budget ?? null,
+      });
+      aiStats.reviewStats = reviewRes.stats;
+      if (reviewRes.findings.length > 0) {
+        filteredFindings = deduplicateFindings([...filteredFindings, ...policy.applyPolicy(reviewRes.findings)]);
+      }
+      if (reviewSpinner) {
+        reviewSpinner.succeed(chalk.green(`Whole-file review complete (${reviewRes.stats.filesReviewed} file(s), ${reviewRes.findings.length} finding(s))`));
+      }
+    }
+    if (provider && filteredFindings.length > 0) {
+      aiStats.mode = 'llm';
+      aiStats.provider = provider.name;
       const aiSpinner = machineOutput ? null : ora({ text: `Classifying with ${provider.name}...`, color: 'cyan' }).start();
       try {
-        // Check LLM cache for existing classifications
-        const llmCache = cache.loadLLMClassifications();
+        const llmTag = `${provider.name}:${provider.model || ''}`;
+        const llmCache = options.cache === false ? {} : cache.loadLLMClassifications();
         const uncachedFindings = [];
         let cachedCount = 0;
 
-        for (const finding of filteredFindings) {
-          const key = cache.getLLMCacheKey(finding);
+        // METH-02: LLM-discovered findings (--review/--swarm) are never
+        // submitted to the same-run classifier — an LLM must not judge its
+        // own same-run discoveries out of the scored set.
+        const classifiableFindings = filteredFindings.filter(f =>
+          f.source !== 'LLM Whole-File Review' && f.source !== 'SwarmOrchestrator');
+
+        for (const finding of classifiableFindings) {
+          const key = cache.getLLMCacheKey(finding, llmTag);
           const cached = llmCache[key];
           if (cached) {
             finding.aiClassification = cached.classification;
@@ -426,18 +565,31 @@ export async function auditCommand(targetPath = '.', options = {}) {
             uncachedFindings.push(finding);
           }
         }
+        aiStats.cachedCount = cachedCount;
 
-        // Only send uncached findings to LLM
-        if (uncachedFindings.length > 0) {
-          const classifications = await provider.classify(uncachedFindings);
-          const newCacheEntries = {};
-          for (const cl of classifications) {
-            const finding = filteredFindings.find(f => `${f.file}:${f.line}` === cl.id);
+        // Prioritize higher severity findings and batch within configured limit (default 100)
+        const sevRank = { critical: 0, high: 1, medium: 2, low: 3 };
+        const aiLimit = Math.max(1, Number(options.aiLimit) || 100);
+        const prioritized = [...uncachedFindings].sort((a, b) =>
+          (sevRank[a.severity] ?? 4) - (sevRank[b.severity] ?? 4)
+        );
+        const toClassify = prioritized.slice(0, aiLimit);
+        aiStats.skippedDueToLimit = Math.max(0, prioritized.length - toClassify.length);
+
+        const newCacheEntries = {};
+        const BATCH_SIZE = 25;
+        for (let offset = 0; offset < toClassify.length; offset += BATCH_SIZE) {
+          const batch = toClassify.slice(offset, offset + BATCH_SIZE);
+          const classifications = (await provider.classify(batch)) || [];
+          const safeClassifications = Array.isArray(classifications) ? classifications : [];
+          for (const cl of safeClassifications) {
+            const finding = batch.find(f => `${f.file}:${f.line}` === cl.id)
+              || filteredFindings.find(f => `${f.file}:${f.line}` === cl.id);
             if (finding) {
               finding.aiClassification = cl.classification;
               finding.aiReason = cl.reason;
               finding.aiFix = cl.fix;
-              const key = cache.getLLMCacheKey(finding);
+              const key = cache.getLLMCacheKey(finding, llmTag);
               newCacheEntries[key] = {
                 classification: cl.classification,
                 reason: cl.reason,
@@ -446,16 +598,131 @@ export async function auditCommand(targetPath = '.', options = {}) {
               };
             }
           }
+        }
+        if (options.cache !== false && Object.keys(newCacheEntries).length > 0) {
           cache.saveLLMClassifications(newCacheEntries);
         }
 
+        aiStats.evaluatedCount = cachedCount + toClassify.length;
+        const limitNote = aiStats.skippedDueToLimit > 0
+          ? `; ${aiStats.skippedDueToLimit} skipped beyond --ai-limit ${aiLimit}`
+          : '';
         const cacheNote = cachedCount > 0 ? `, ${cachedCount} cached` : '';
-        if (aiSpinner) aiSpinner.succeed(chalk.green(`AI classification complete (${provider.name}${cacheNote})`));
+        if (aiSpinner) aiSpinner.succeed(chalk.green(`AI classification complete (${provider.name}: ${toClassify.length} analyzed${cacheNote}${limitNote})`));
       } catch (err) {
+        // Machine-readable scans must not lose this: without a field, JSON
+        // consumers see evaluatedCount=0 with no explanation (final-QA).
+        aiStats.classificationError = err.message;
         if (aiSpinner) aiSpinner.fail(chalk.yellow(`AI classification failed: ${err.message}`));
       }
+    } else if (provider) {
+      aiStats.mode = 'llm';
+      aiStats.provider = provider.name;
     }
   }
+
+  // METH-02 (advisory-only LLM verdicts): by default an LLM/Deep
+  // FALSE_POSITIVE verdict ANNOTATES the finding (`aiAdvisory`) and retains
+  // it in scoring + SARIF — aligned with `scan ci` and the README's
+  // "LLM verdicts are advisory". Suppression now requires the explicit
+  // opt-in `--apply-ai-fp`. `--keep-ai-fp` retains without annotation
+  // (backwards-compatible). LLM-discovered findings (--review/--swarm) are
+  // never annotated or suppressed by same-run verdicts. Suppressed items
+  // remain recorded in aiSuppressedFindings.
+  const isAiFalsePositive = (f) =>
+    String(f.aiClassification || '').toUpperCase() === 'FALSE_POSITIVE'
+    || String(f.deepAnalysis?.exploitability || f.deepAnalysis?.verdict || '').toLowerCase() === 'false_positive'
+    || f.deepAnalysis?.triage === 'skip';
+  const isLlmDiscovered = (f) =>
+    f.source === 'LLM Whole-File Review' || f.source === 'SwarmOrchestrator';
+
+  if (options.deep) {
+    const deepEvaluated = filteredFindings.filter(f => f.deepAnalysis).length;
+    if (deepEvaluated > aiStats.evaluatedCount) aiStats.evaluatedCount = deepEvaluated;
+  }
+
+  if (options.ai !== false && !options.noAi && !options.keepAiFp && options.applyAiFp) {
+    const kept = [];
+    for (const f of filteredFindings) {
+      if (isAiFalsePositive(f) && !isLlmDiscovered(f)) aiSuppressedFindings.push(f);
+      else kept.push(f);
+    }
+    filteredFindings = kept;
+    aiStats.suppressedFalsePositiveCount = aiSuppressedFindings.length;
+    if (aiSuppressedFindings.length > 0 && !machineOutput) {
+      console.log(chalk.gray(`  AI filter: ${aiSuppressedFindings.length} false positive(s) suppressed from score & SARIF (--apply-ai-fp)`));
+    }
+  } else if (options.ai !== false && !options.noAi && !options.keepAiFp) {
+    let advisoryCount = 0;
+    for (const f of filteredFindings) {
+      if (isAiFalsePositive(f) && !isLlmDiscovered(f)) {
+        f.aiAdvisory = 'likely_false_positive';
+        advisoryCount++;
+      }
+    }
+    aiStats.advisoryFalsePositiveCount = advisoryCount;
+    aiStats.suppressedFalsePositiveCount = 0;
+    if (advisoryCount > 0 && !machineOutput) {
+      console.log(chalk.gray(`  AI advisory: ${advisoryCount} finding(s) annotated likely_false_positive (retained in score & SARIF; pass --apply-ai-fp to suppress)`));
+    }
+  }
+
+  if (options.deep) {
+    const newFPs = secMemory.learnFromAnalysis([...filteredFindings, ...aiSuppressedFindings]);
+    if (newFPs > 0 && !machineOutput) {
+      console.log(chalk.gray(`  Memory: ${newFPs} new false positive(s) learned and will be suppressed in future scans`));
+    }
+  }
+
+  // Score (after AI filtering so score & SARIF accurately reflect enabled/disabled AI)
+  const scoringEngine = new ScoringEngine();
+  let scoreResult = scoringEngine.compute(filteredFindings, depVulns);
+  const scanComplete = scanErrors.length === 0;
+  scoreResult.scanComplete = scanComplete;
+  scoreResult.scanErrors = scanErrors;
+  // Intel freshness is advisory (never fails the scan), but a stale/missing
+  // feed silently disables OSV/GHSA/KEV/EPSS enrichment — surface it.
+  const intelStaleness = ThreatIntel.getStaleness();
+  scoreResult.scanWarnings = intelStaleness.stale
+    ? [{
+      code: 'intel-stale',
+      message: intelStaleness.neverUpdated
+        ? 'Threat-intel feed has never been updated (seed-only enrichment) — run: praxis intel update'
+        : `Threat-intel feed is ${Math.max(0, Math.round(intelStaleness.ageMs / 86_400_000))}d old — run: praxis intel update`,
+    }]
+    : [];
+  // FEAT-03: a rejected remote ThreatPack signature must never be silent.
+  const tpWarning = ThreatIntel.getThreatPackSignatureWarning();
+  if (tpWarning) scoreResult.scanWarnings.push(tpWarning);
+  if (scoreResult.scanWarnings.length > 0 && !machineOutput) {
+    console.error(chalk.yellow(`[praxis] ${scoreResult.scanWarnings[0].message}`));
+  }
+  scoreResult.dependencyAudit = dependencyAudit;
+  scoreResult.aiStats = aiStats;
+  scoreResult.aiSuppressedFindings = aiSuppressedFindings;
+  scoreResult.skippedAgents = skippedAgents;
+  if (!scanComplete) {
+    console.error('[praxis] Scan incomplete; the score reflects only available results.');
+    for (const error of scanErrors) console.error(`[praxis] ${error.phase}: ${error.message}`);
+  }
+  // Round score to 1 decimal place to avoid floating-point noise (e.g., 63.300000000000004)
+  scoreResult.score = Math.round(scoreResult.score * 10) / 10;
+  scoreResult.historyDir = stateDir;
+  if (scanComplete) scoringEngine.saveToHistory(absolutePath, scoreResult, suppressions, { stateDir });
+
+  // Score and filtered findings must exist before the best-effort playbook update.
+  try {
+    if (scanComplete) {
+      const playbook = new ScanPlaybook(absolutePath, { stateDir });
+      const suppressedRules = secMemory.list().map(entry => entry.rule).filter(Boolean);
+      playbook.update(recon, { score: scoreResult.score, grade: scoreResult.grade?.letter || scoreResult.grade, totalFindings: filteredFindings.length }, filteredFindings, suppressedRules);
+    }
+  } catch { /* non-fatal */ }
+
+  const gradeColor = scoreResult.score >= 75 ? chalk.green.bold : scoreResult.score >= 60 ? chalk.yellow.bold : chalk.red.bold;
+  if (scoreSpinner) scoreSpinner.succeed(
+    chalk.white('[Phase 4/4] Score: ') + gradeColor(`${scoreResult.score}/100 ${scoreResult.grade.letter}`)
+  );
 
   // ── Secrets Verification (optional, --verify flag) ─────────────────────
   if (options.verify) {
@@ -474,7 +741,7 @@ export async function auditCommand(targetPath = '.', options = {}) {
       if (activeCount > 0 && !machineOutput) {
         console.log(chalk.red.bold('  ⚠ ACTIVE SECRETS DETECTED — rotate immediately:'));
         for (const r of verifyResults.filter(r => r.result.active === true)) {
-          const rel = path.relative(absolutePath, r.finding.file).replace(/\\/g, '/');
+          const rel = displayPath(r.finding.file || '', absolutePath);
           console.log(chalk.red(`    ${r.result.provider}: ${rel}:${r.finding.line} — ${r.result.info}`));
         }
       }
@@ -498,12 +765,19 @@ export async function auditCommand(targetPath = '.', options = {}) {
     }
   }
 
-  // ── Build Remediation Plan ────────────────────────────────────────────────
-  const remediationPlan = buildRemediationPlan(filteredFindings, depVulns, absolutePath);
+  // Build Remediation Plan
+  let remediationPlan = buildRemediationPlan(filteredFindings, depVulns, absolutePath);
 
   // Skip all output and file generation for inner agentic re-scans
   if (options._agenticInner) {
-    return { score: scoreResult.score, findings: filteredFindings, scanComplete, scanErrors, dependencyAudit };
+    return {
+      score: scoreResult.score,
+      scoreResult,
+      findings: filteredFindings,
+      scanComplete,
+      scanErrors,
+      dependencyAudit,
+    };
   }
 
   // ── Agentic Loop (--agentic) ────────────────────────────────────────────
@@ -512,15 +786,16 @@ export async function auditCommand(targetPath = '.', options = {}) {
   // can run. The inner re-scans use _agenticInner: true to skip process.exit.
   let verificationComplete = true;
   if (options.agentic && !options._agenticInner && scanComplete) {
-    const maxIter = typeof options.agentic === 'number' ? options.agentic : 3;
-    const targetScore = options.agenticTarget ?? 75;
+    const maxIter = typeof options.agentic === 'number' && !Number.isNaN(options.agentic) ? options.agentic : 3;
+    const targetScore = typeof options.agenticTarget === 'number' && !Number.isNaN(options.agenticTarget) ? options.agenticTarget : 75;
     let iteration = 1;
     let currentScore = scoreResult.score;
     let currentFindings = filteredFindings;
+    let lastInnerResult = null;
 
     if (!machineOutput) {
       console.log();
-      console.log(chalk.cyan.bold(`  Agentic mode: scan→fix→verify loop (max ${maxIter} iterations, target score: ${targetScore})`));
+      console.log(chalk.cyan.bold(`  Agentic mode: annotate findings with praxis-ignore review comments and re-scan (max ${maxIter} iterations, target score: ${targetScore}) — no code fixes are applied`));
     }
 
     while (currentScore < targetScore && iteration <= maxIter) {
@@ -530,7 +805,7 @@ export async function auditCommand(targetPath = '.', options = {}) {
 
       const actionable = currentFindings.filter(f => f.fix && f.severity !== 'low');
       if (actionable.length === 0) {
-        if (!machineOutput) console.log(chalk.gray('  No auto-fixable findings — stopping agentic loop.'));
+        if (!machineOutput) console.log(chalk.gray('  No annotatable findings — stopping agentic loop.'));
         break;
       }
 
@@ -542,7 +817,7 @@ export async function auditCommand(targetPath = '.', options = {}) {
       if (fixCount === 0) break;
 
       // Re-scan without recursing into the agentic loop or calling process.exit
-      const innerResult = await runAuditInner(targetPath, {
+      const innerResult = await runAuditInner(absolutePath, {
         ...options,
         agentic: false,
         _agenticInner: true,
@@ -564,6 +839,7 @@ export async function auditCommand(targetPath = '.', options = {}) {
         process.exitCode = 1;
         break;
       }
+      lastInnerResult = innerResult;
       currentScore = innerResult?.score ?? currentScore;
       currentFindings = innerResult?.findings ?? currentFindings;
 
@@ -574,6 +850,18 @@ export async function auditCommand(targetPath = '.', options = {}) {
       }
 
       iteration++;
+    }
+
+    if (lastInnerResult) {
+      filteredFindings = lastInnerResult.findings;
+      if (lastInnerResult.scoreResult) {
+        scoreResult = lastInnerResult.scoreResult;
+      } else {
+        scoreResult.score = lastInnerResult.score;
+      }
+      scoreResult.scanComplete = scanComplete && verificationComplete;
+      scoreResult.scanErrors = scanErrors;
+      remediationPlan = buildRemediationPlan(filteredFindings, depVulns, absolutePath);
     }
 
     if (!machineOutput) {
@@ -588,54 +876,22 @@ export async function auditCommand(targetPath = '.', options = {}) {
   // ── Output ────────────────────────────────────────────────────────────────
   if (!machineOutput) console.log();
 
-  if (options.csv) {
-    outputCSV(filteredFindings, depVulns, scoreResult, absolutePath);
-  } else if (options.md) {
-    outputMarkdown(scoreResult, filteredFindings, depVulns, remediationPlan, absolutePath);
-  } else if (options.json) {
-    outputJSON(scoreResult, filteredFindings, depVulns, recon, agentResults, remediationPlan, suppressions, options.compare ? scoringEngine.loadHistory(absolutePath) : null, filesScanned, absolutePath);
-  } else if (options.sarif) {
-    outputSARIF(filteredFindings, absolutePath);
-  } else {
-    printReport(scoreResult, filteredFindings, depVulns, recon, remediationPlan, absolutePath, filesScanned);
+  const historySnapshot = options.compare ? scoringEngine.loadHistory(absolutePath, { stateDir }) : null;
+  const jsonPayloadString = buildAuditJSONString(
+    scoreResult, filteredFindings, depVulns, recon, agentResults,
+    remediationPlan, suppressions, historySnapshot, filesScanned, absolutePath,
+    { stateDir, reportsDir }
+  );
+
+  // Persist redacted JSON result into the project's external results folder
+  if (scanComplete) {
+    try {
+      fs.mkdirSync(reportsDir, { recursive: true });
+      fs.writeFileSync(path.join(reportsDir, 'praxis-report.json'), jsonPayloadString, 'utf8');
+    } catch { /* non-fatal */ }
   }
 
-  // ── HTML Report — always on for human output, or when --html is explicit ──
-  const explicitHtml = typeof options.html === 'string' || options.html === true;
-  if (explicitHtml || (!options.json && !options.sarif && !options.csv && !options.md)) {
-    const htmlPath = typeof options.html === 'string' ? options.html : 'praxis-report.html';
-    const reporter = new HTMLReporter();
-    reporter.generateToFile(scoreResult, filteredFindings, recon, absolutePath, htmlPath, agentResults, filesScanned);
-
-    // If --html-dir or --suite specified, also generate granular multi-page report suite
-    if (options.htmlDir || options['html-dir'] || options.suite) {
-      const suiteDir = typeof (options.htmlDir || options['html-dir'] || options.suite) === 'string'
-        ? (options.htmlDir || options['html-dir'] || options.suite)
-        : 'report';
-      reporter.generateReportSuite(scoreResult, filteredFindings, depVulns, recon, remediationPlan, absolutePath, suiteDir, agentResults, filesScanned);
-    }
-
-    // Keep stdout pure JSON/SARIF when combined with machine output
-    const note = machineOutput ? console.error : console.log;
-    note();
-    note(chalk.cyan(`  Full report: ${chalk.white.bold(htmlPath)}`));
-    note(chalk.gray(`  Dashboard:   `) + chalk.cyan(''));
-
-    // PDF export
-    if (options.pdf) {
-      const pdfPath = typeof options.pdf === 'string' ? options.pdf : 'praxis-report.pdf';
-      const result = generatePDF(path.resolve(htmlPath), path.resolve(pdfPath));
-      if (result) {
-        note(chalk.cyan(`  PDF report:  ${chalk.white.bold(pdfPath)}`));
-      } else {
-        // Fallback: print-optimized HTML
-        const fallbackPath = pdfPath.replace(/\.pdf$/, '.print.html');
-        generatePrintHTML(path.resolve(htmlPath), path.resolve(fallbackPath));
-        note(chalk.yellow(`  Chrome not found — saved print-optimized HTML: ${fallbackPath}`));
-        note(chalk.gray('  Open in a browser and Print → Save as PDF'));
-      }
-    }
-  }
+  emitAuditOutputs({ options, machineOutput, filteredFindings, depVulns, scoreResult, recon, remediationPlan, absolutePath, filesScanned, jsonPayloadString, reportsDir, gitClone, agentResults });
 
   if (!machineOutput && !options.csv && !options.md) {
     // ── Policy Violations ──────────────────────────────────────────────────
@@ -654,7 +910,7 @@ export async function auditCommand(targetPath = '.', options = {}) {
     }
 
     // ── Trend ───────────────────────────────────────────────────────────────
-    const trend = scoringEngine.getTrend(absolutePath, scoreResult.score);
+    const trend = scoringEngine.getTrend(absolutePath, scoreResult.score, { stateDir });
     if (trend) {
       const arrow = trend.diff > 0 ? chalk.green('↑') : trend.diff < 0 ? chalk.red('↓') : chalk.gray('→');
       const roundedDiff = Math.round(trend.diff * 10) / 10;
@@ -664,7 +920,7 @@ export async function auditCommand(targetPath = '.', options = {}) {
 
     // ── Detailed Comparison ────────────────────────────────────────────────
     if (options.compare) {
-      printComparison(scoringEngine, absolutePath, scoreResult);
+      printComparison(scoringEngine, absolutePath, scoreResult, stateDir);
     }
 
     console.log();
@@ -677,30 +933,8 @@ export async function auditCommand(targetPath = '.', options = {}) {
   // a plain scan reports findings and exits 0 (CI gating belongs to `scan ci`).
   // Use process.exitCode (natural event-loop drain) instead of process.exit()
   // so in-flight libuv handles (plugin dynamic imports, etc.) close cleanly.
-  if (!scanComplete || !verificationComplete) process.exitCode = 1;
-  if (scanComplete && verificationComplete && options.failBelow !== undefined) {
-    let threshold = 75;
-    if (options.failBelow === 'baseline') {
-      // Read baseline score from .praxis/hermes-baseline.json
-      const baselinePath = path.join(absolutePath, '.praxis', 'hermes-baseline.json');
-      try {
-        const baseline = JSON.parse(fs.readFileSync(baselinePath, 'utf-8'));
-        threshold = baseline.score || 0;
-        if (!machineOutput) {
-          console.log(chalk.gray(`  Baseline threshold: ${threshold}/100 (from ${baselinePath})`));
-        }
-      } catch {
-        if (!machineOutput) {
-          console.log(chalk.yellow(`  Warning: could not read baseline — using score 0 as threshold`));
-        }
-        threshold = 0;
-      }
-    } else {
-      const parsed = parseInt(options.failBelow, 10);
-      threshold = Number.isNaN(parsed) ? 75 : parsed;
-    }
-    process.exitCode = scoreResult.score >= threshold ? 0 : 1;
-  }
+  const exitCode = resolveExitCode({ scanComplete, verificationComplete, options, machineOutput, scoreResult, absolutePath });
+  if (exitCode !== undefined) process.exitCode = exitCode;
   } finally {
     if (gitClone) {
       if (!options.keepClone) {
@@ -773,6 +1007,7 @@ function buildRemediationPlan(findings, depVulns, rootPath) {
 
     // Individual items for non-.env secrets
     for (const f of nonEnvSecrets) {
+      const safe = redactFinding(f);
       plan.push({
         priority: priority++,
         severity: sev,
@@ -780,7 +1015,7 @@ function buildRemediationPlan(findings, depVulns, rootPath) {
         categoryLabel: 'SECRETS',
         title: f.title || f.rule,
         file: `${displayPath(f.file, rootPath)}:${f.line}`,
-        action: f.aiFix || f.fix || f.description,
+        action: safe.aiFix || safe.fix || safe.description,
         effort: 'low',
       });
     }
@@ -801,14 +1036,16 @@ function buildRemediationPlan(findings, depVulns, rootPath) {
 
     // Dep vulns at this severity
     for (const d of depVulns.filter(v => v.severity === sev || (sev === 'medium' && v.severity === 'moderate'))) {
+      const pkgName = d.name || d.package || d.id;
+      const desc = d.title || d.description || '';
       plan.push({
         priority: priority++,
         severity: sev,
         category: 'deps',
         categoryLabel: 'DEPENDENCIES',
-        title: `Vulnerable: ${d.package || d.id}`,
+        title: `Vulnerable: ${pkgName}${d.cve ? ` (${d.cve})` : ''}`,
         file: 'package.json',
-        action: d.description ? `${d.description.slice(0, 80)}` : 'Update to patched version',
+        action: d.fix ? `Update to ${d.fix}` : (desc ? `${desc.slice(0, 80)}` : 'Update to patched version'),
         effort: 'medium',
       });
     }
@@ -844,7 +1081,7 @@ function printReport(scoreResult, findings, depVulns, recon, plan, rootPath, fil
   console.log(chalk.white.bold('  Category Breakdown'));
   console.log(chalk.gray('  ' + '─'.repeat(56)));
 
-  for (const [key, cat] of Object.entries(scoreResult.categories)) {
+  for (const [, cat] of Object.entries(scoreResult.categories)) {
     const count = Object.values(cat.counts).reduce((a, b) => a + b, 0);
     const icon = count === 0 ? chalk.green('✔') : chalk.red('✘');
     const status = count === 0 ? chalk.green('clean') : chalk.red(`${count} issue(s)`);
@@ -918,11 +1155,12 @@ function printReport(scoreResult, findings, depVulns, recon, plan, rootPath, fil
 // JSON OUTPUT
 // =============================================================================
 
-function outputJSON(scoreResult, findings, depVulns, recon, agentResults, remediationPlan, suppressions, history, filesScanned = null, absolutePath = process.cwd()) {
+function buildAuditJSONString(scoreResult, findings, depVulns, recon, agentResults, remediationPlan, suppressions, history, filesScanned = null, absolutePath = process.cwd(), scanDirs = null) {
   const output = {
     score: scoreResult.score,
     scanComplete: scoreResult.scanComplete,
     scanErrors: scoreResult.scanErrors,
+    scanWarnings: scoreResult.scanWarnings || [],
     dependencyAudit: scoreResult.dependencyAudit,
     grade: scoreResult.grade.letter,
     gradeLabel: scoreResult.grade.label,
@@ -937,36 +1175,67 @@ function outputJSON(scoreResult, findings, depVulns, recon, agentResults, remedi
       }])
     ),
     findings: findings.map(f => {
+      const safe = redactFinding(f);
       return {
         // Secret findings are built here rather than by an agent, so they never
         // pass through the orchestrator's normalisation. Do it at the source —
         // see cli/core/paths.js. This used to be the fourth copy of the same
         // strippers, which is how an absolute path reached the JSON report with
         // its drive letter removed and the username left behind.
-        file: displayPath(f.file, absolutePath),
-        line: f.line, severity: f.severity, category: f.category,
-        rule: f.rule, title: f.title, description: f.description, fix: f.fix,
-        cwe: f.cwe, owasp: f.owasp,
-        ...(f.eaa ? { eaa: f.eaa } : {}),
-        ...(f.confidence ? { confidence: f.confidence } : {}),
-        ...(f.standards ? { standards: f.standards } : {}),
-        ...(f.deepAnalysis ? { deepAnalysis: f.deepAnalysis } : {}),
-        ...(f.aiClassification ? {
-          aiClassification: f.aiClassification,
-          ...(f.aiReason ? { aiReason: f.aiReason } : {}),
-          ...(f.aiFix ? { aiFix: f.aiFix } : {}),
+        file: displayPath(safe.file, absolutePath),
+        line: safe.line, severity: safe.severity, category: safe.category,
+        rule: safe.rule, title: safe.title, description: safe.description, fix: safe.fix,
+        cwe: safe.cwe, owasp: safe.owasp,
+        ...(safe.eaa ? { eaa: safe.eaa } : {}),
+        ...(safe.source ? { source: safe.source } : {}),
+        ...(safe.confidence ? { confidence: safe.confidence } : {}),
+        ...(safe.evidenceTier ? { evidenceTier: safe.evidenceTier } : {}),
+        ...(safe.verified !== undefined ? { verified: safe.verified } : {}),
+        ...(safe.verifierNote ? { verifierNote: safe.verifierNote } : {}),
+        ...(safe.standards ? { standards: safe.standards } : {}),
+        ...(safe.deepAnalysis ? { deepAnalysis: safe.deepAnalysis } : {}),
+        ...(safe.aiClassification ? {
+          aiClassification: safe.aiClassification,
+          ...(safe.aiReason ? { aiReason: safe.aiReason } : {}),
+          ...(safe.aiFix ? { aiFix: safe.aiFix } : {}),
         } : {}),
+        ...(safe.aiAdvisory ? { aiAdvisory: safe.aiAdvisory } : {}),
       };
     }),
     depVulns: depVulns.map(d => ({
-      severity: d.severity, package: d.package || d.id, description: d.description,
+      severity: d.severity,
+      package: d.name || d.package || d.id,
+      cve: d.cve || d.id || null,
+      description: d.title || d.description || '',
+      fix: d.fix || null,
+      range: d.range || null,
+      url: d.url || null,
     })),
     remediationPlan,
     recon,
     agents: agentResults,
+    skippedAgents: scoreResult.skippedAgents || [],
     // Provenance: which tool, runtime and vendored data produced these numbers.
     fingerprint: buildScanFingerprint({ filesScanned }),
+    ...(scoreResult.aiStats ? { aiStats: scoreResult.aiStats } : {}),
+    ...(Array.isArray(scoreResult.aiSuppressedFindings) && scoreResult.aiSuppressedFindings.length > 0
+      ? {
+        aiSuppressedFindings: scoreResult.aiSuppressedFindings.map(f => {
+          const safe = redactFinding(f);
+          return {
+            file: displayPath(safe.file, absolutePath),
+            line: safe.line,
+            severity: safe.severity,
+            rule: safe.rule,
+            title: safe.title,
+            aiClassification: safe.aiClassification || safe.deepAnalysis?.exploitability || safe.deepAnalysis?.verdict || 'false_positive',
+            ...(safe.aiReason ? { aiReason: safe.aiReason } : {}),
+          };
+        }),
+      }
+      : {}),
   };
+  if (scoreResult.tierCounts) output.tierCounts = scoreResult.tierCounts;
   if (scoreResult.compliance) output.compliance = scoreResult.compliance;
   if (scoreResult.standardsSummary) output.standardsSummary = scoreResult.standardsSummary;
   if (scoreResult.agenticSummary) output.agenticSummary = scoreResult.agenticSummary;
@@ -991,7 +1260,10 @@ function outputJSON(scoreResult, findings, depVulns, recon, agentResults, remedi
       ),
     };
   }
-  console.log(JSON.stringify(output, null, 2));
+  if (scanDirs?.reportsDir) {
+    output.resultsDir = scanDirs.reportsDir;
+  }
+  return renderOutput('json', output);
 }
 
 // =============================================================================
@@ -1014,88 +1286,26 @@ function outputSARIF(findings, rootPath) {
 // FILE SCANNING (inline from scan.js to avoid circular deps)
 // =============================================================================
 
-// Walk up from `start` looking for `name`. Returns the absolute path or null.
-// Bounded to 8 ancestors to avoid runaway loops on weird filesystems.
-function findUpwards(start, name) {
-  let dir = path.resolve(start);
-  for (let i = 0; i < 8; i++) {
-    const candidate = path.join(dir, name);
-    if (fs.existsSync(candidate)) return candidate;
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
-  }
-  return null;
-}
-
-async function findFiles(rootPath) {
-  const globIgnore = Array.from(SKIP_DIRS).map(dir => `**/${dir}/**`);
-
-  // Respect .gitignore patterns
-  const gitignoreGlobs = loadGitignorePatterns(rootPath);
-  globIgnore.push(...gitignoreGlobs);
-
-  // Load .praxisignore — walk up to the project root so subdirectory scans
-  // still honor the repo-level ignore file.
-  const ignorePath = findUpwards(rootPath, '.praxisignore');
-  if (ignorePath) {
-    try {
-      const patterns = fs.readFileSync(ignorePath, 'utf-8')
-        .split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#'));
-      for (const p of patterns) {
-        if (p.endsWith('/')) { globIgnore.push(`**/${p}**`); }
-        else { globIgnore.push(`**/${p}`); globIgnore.push(p); }
-      }
-    } catch { /* skip */ }
-  }
-
-  const files = await fg('**/*', {
-    cwd: rootPath, absolute: true, onlyFiles: true, ignore: globIgnore, dot: true
-  });
-
-  return files.filter(file => {
-    const ext = path.extname(file).toLowerCase();
-    if (SKIP_EXTENSIONS.has(ext)) return false;
-    if (SKIP_FILENAMES.has(path.basename(file))) return false;
-    if (path.basename(file).endsWith('.min.js') || path.basename(file).endsWith('.min.css')) return false;
-    try { if (fs.statSync(file).size > MAX_FILE_SIZE) return false; } catch { return false; }
-    return true;
+async function findFiles(rootPath, options = {}) {
+  return discoverProjectFiles(rootPath, {
+    includeTests: !options.excludeTests,
+    upwardsIgnore: true,
   });
 }
 
+let _extraSecretPatterns = null;
 function scanFileForSecrets(filePath) {
-  const findings = [];
-  try {
-    const content = fs.readFileSync(filePath, 'utf-8');
-    const lines = content.split('\n');
-    for (let lineNum = 0; lineNum < lines.length; lineNum++) {
-      const line = lines[lineNum];
-      if (/praxis-ignore/i.test(line)) continue;
-      for (const pattern of SECRET_PATTERNS) {
-        pattern.pattern.lastIndex = 0;
-        let match;
-        while ((match = pattern.pattern.exec(line)) !== null) {
-          if (isDocumentedSecretExample(pattern.name, match[0])) continue;
-
-          if (pattern.requiresEntropyCheck && !isHighEntropyMatch(match[0])) continue;
-          findings.push({
-            line: lineNum + 1, column: match.index + 1, matched: match[0],
-            patternName: pattern.name, severity: pattern.severity,
-            confidence: getConfidence(pattern, match[0]),
-            description: pattern.description, category: pattern.category || 'secret'
-          });
-        }
-      }
+  if (_extraSecretPatterns === null) {
+    try {
+      _extraSecretPatterns = compileExtraSecretPatterns(ThreatIntel.getExtraSecretRules());
+    } catch {
+      _extraSecretPatterns = [];
     }
-  } catch { /* skip */ }
-
-  const seen = new Set();
-  return findings.filter(f => {
-    const key = `${f.line}:${f.matched}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  }
+  const patterns = _extraSecretPatterns.length > 0
+    ? [...SECRET_PATTERNS, ..._extraSecretPatterns]
+    : SECRET_PATTERNS;
+  return scanFileSecrets(filePath, { patterns, dedupBy: 'matched' });
 }
 
 function deduplicateFindings(findings) {
@@ -1139,9 +1349,11 @@ function countSuppressions(files) {
 
 function outputCSV(findings, depVulns, scoreResult, rootPath) {
   const escape = (s) => {
-    if (!s) return '';
-    const str = String(s).replace(/"/g, '""');
-    return str.includes(',') || str.includes('"') || str.includes('\n') ? `"${str}"` : str;
+    if (s === null || s === undefined) return '';
+    let str = String(s);
+    if (/^[=+\-@\t\r]/.test(str)) str = `'${str}`;
+    str = str.replace(/"/g, '""');
+    return str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r') ? `"${str}"` : str;
   };
 
   console.log('severity,category,rule,file,line,title,description,fix');
@@ -1154,10 +1366,12 @@ function outputCSV(findings, depVulns, scoreResult, rootPath) {
     ].join(','));
   }
   for (const d of depVulns) {
+    const pkgName = d.name || d.package || d.id;
+    const desc = d.title || d.description || '';
     console.log([
-      escape(d.severity), 'deps', escape(d.id || d.package),
-      'package.json', '', escape(`Vulnerable: ${d.package || d.id}`),
-      escape(d.description), escape('Update to patched version'),
+      escape(d.severity), 'deps', escape(d.cve || d.id || pkgName),
+      'package.json', '', escape(`Vulnerable: ${pkgName}`),
+      escape(desc), escape(d.fix ? `Update to ${d.fix}` : 'Update to patched version'),
     ].join(','));
   }
 }
@@ -1167,6 +1381,12 @@ function outputCSV(findings, depVulns, scoreResult, rootPath) {
 // =============================================================================
 
 function outputMarkdown(scoreResult, findings, depVulns, remediationPlan, rootPath) {
+  const mdEscape = (s, maxLen = 80) =>
+    String(s ?? '')
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/\|/g, '\\|')
+      .slice(0, maxLen);
+
   const lines = [];
   lines.push('# Praxis Security Report');
   lines.push('');
@@ -1182,7 +1402,7 @@ function outputMarkdown(scoreResult, findings, depVulns, remediationPlan, rootPa
   lines.push('|----------|--------|-----------|');
   for (const [, cat] of Object.entries(scoreResult.categories)) {
     const count = Object.values(cat.counts).reduce((a, b) => a + b, 0);
-    lines.push(`| ${cat.label} | ${count} | -${cat.deduction} |`);
+    lines.push(`| ${mdEscape(cat.label)} | ${count} | -${cat.deduction} |`);
   }
   lines.push('');
 
@@ -1197,7 +1417,7 @@ function outputMarkdown(scoreResult, findings, depVulns, remediationPlan, rootPa
     lines.push('|------|------|-------------|-----|');
     for (const f of sevFindings) {
       const relFile = displayPath(f.file, rootPath);
-      lines.push(`| ${relFile}:${f.line} | ${f.rule} | ${(f.description || '').slice(0, 80)} | ${(f.fix || '').slice(0, 60)} |`);
+      lines.push(`| ${mdEscape(`${relFile}:${f.line}`, 120)} | ${mdEscape(f.rule, 60)} | ${mdEscape(f.description, 80)} | ${mdEscape(f.fix, 60)} |`);
     }
     lines.push('');
   }
@@ -1209,7 +1429,9 @@ function outputMarkdown(scoreResult, findings, depVulns, remediationPlan, rootPa
     lines.push('| Severity | Package | Description |');
     lines.push('|----------|---------|-------------|');
     for (const d of depVulns) {
-      lines.push(`| ${d.severity} | ${d.package || d.id} | ${(d.description || '').slice(0, 80)} |`);
+      const pkgName = d.name || d.package || d.id;
+      const desc = d.title || d.description || '';
+      lines.push(`| ${mdEscape(d.severity, 20)} | ${mdEscape(pkgName, 60)} | ${mdEscape(desc, 80)} |`);
     }
     lines.push('');
   }
@@ -1221,8 +1443,10 @@ function outputMarkdown(scoreResult, findings, depVulns, remediationPlan, rootPa
 // COMPARISON OUTPUT
 // =============================================================================
 
-function printComparison(scoringEngine, rootPath, scoreResult) {
-  const history = scoringEngine.loadHistory(rootPath);
+export const _internals = { buildRemediationPlan, buildAuditJSONString };
+
+function printComparison(scoringEngine, rootPath, scoreResult, stateDir = null) {
+  const history = scoringEngine.loadHistory(rootPath, stateDir ? { stateDir } : {});
   if (history.length < 2) {
     console.log(chalk.gray('\n  No previous scan to compare against.'));
     return;

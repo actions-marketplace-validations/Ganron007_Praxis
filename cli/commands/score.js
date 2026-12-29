@@ -28,19 +28,15 @@
 
 import fs from 'fs';
 import path from 'path';
-import fg from '../core/glob.js';
 import chalk from 'chalk';
 import ora from 'ora';
 import {
   SECRET_PATTERNS,
-  SECURITY_PATTERNS,
-  SKIP_DIRS,
-  SKIP_EXTENSIONS,
-  SKIP_FILENAMES,
-  TEST_FILE_PATTERNS,
-  MAX_FILE_SIZE
 } from '../utils/patterns.js';
-import { isHighEntropyMatch, isDocumentedSecretExample } from '../utils/entropy.js';
+import { getLightweightCodePatterns } from '../utils/lightweight-patterns.js';
+import { discoverProjectFiles, scanFileSecrets } from '../core/scanner.js';
+import { redactFinding } from '../core/output/redact.js';
+import { validateDir } from '../core/fs.js';
 import { runDepsAudit } from './deps.js';
 import * as output from '../utils/output.js';
 
@@ -70,39 +66,63 @@ const GRADES = [
 // =============================================================================
 
 export async function scoreCommand(targetPath = '.', options = {}) {
-  const absolutePath = path.resolve(targetPath);
-
-  if (!fs.existsSync(absolutePath)) {
-    output.error(`Path does not exist: ${absolutePath}`);
-    process.exit(1);
+  const jsonMode = Boolean(options.json);
+  const absolutePath = validateDir(targetPath, { exitOnMissing: false });
+  if (!absolutePath) {
+    const resolved = path.resolve(targetPath || '.');
+    const errMsg = !fs.existsSync(resolved)
+      ? `Path does not exist: ${resolved}`
+      : `Target must be a directory: ${resolved}`;
+    if (jsonMode) {
+      console.log(JSON.stringify({ target: resolved, error: errMsg }, null, 2));
+    } else {
+      output.error(errMsg);
+    }
+    process.exitCode = 1;
+    return;
   }
 
-  console.log();
-  output.header('Security Health Score');
-  console.log();
+  if (!jsonMode) {
+    console.log();
+    output.header('Security Health Score');
+    console.log();
+  }
 
   const runDeps = options.deps !== false; // --no-deps sets options.deps = false
 
   // ── 1. Scan for secrets and code vulns ──────────────────────────────────────
-  const spinner = ora({ text: 'Scanning for secrets and vulnerabilities...', color: 'cyan' }).start();
+  const spinner = jsonMode ? null : ora({ text: 'Scanning for secrets and vulnerabilities...', color: 'cyan' }).start();
 
   let findings = [];
-  let filesScanned = 0;
+  let filesScanned;
 
   try {
-    const files = await findFiles(absolutePath);
+    const files = await discoverProjectFiles(absolutePath, {
+      includeTests: true,
+      respectGitignore: true,
+      respectPraxisignore: true,
+    });
     filesScanned = files.length;
-    spinner.text = `Scanning ${files.length} files...`;
+    if (spinner) spinner.text = `Scanning ${files.length} files...`;
 
     for (const file of files) {
-      const fileFindings = scanFile(file);
+      const fileFindings = scanFileSecrets(file, {
+        patterns: ALL_PATTERNS,
+        dedupBy: 'location',
+        file: path.relative(absolutePath, file) || path.basename(file),
+      });
       findings = findings.concat(fileFindings);
     }
-    spinner.stop();
+    if (spinner) spinner.stop();
   } catch (err) {
-    spinner.fail('Scan failed');
-    output.error(err.message);
-    process.exit(1);
+    if (jsonMode) {
+      console.log(JSON.stringify({ target: absolutePath, error: err.message }, null, 2));
+    } else {
+      spinner.fail('Scan failed');
+      output.error(err.message);
+    }
+    process.exitCode = 1;
+    return;
   }
 
   const secretFindings = findings.filter(f => f.category !== 'vulnerability');
@@ -111,17 +131,19 @@ export async function scoreCommand(targetPath = '.', options = {}) {
   // ── 2. Dependency audit ──────────────────────────────────────────────────────
   let depVulns = [];
   let pm = null;
+  let depsError = null;
 
   if (runDeps) {
-    const depSpinner = ora({ text: 'Auditing dependencies...', color: 'cyan' }).start();
+    const depSpinner = jsonMode ? null : ora({ text: 'Auditing dependencies...', color: 'cyan' }).start();
     try {
       const result = await runDepsAudit(absolutePath);
       pm = result.pm;
-      depVulns = result.vulns;
-      depSpinner.stop();
-    } catch {
-      depSpinner.stop();
-      // Dep audit failure doesn't block scoring — just skip
+      depVulns = result.vulns || [];
+      depsError = result.error || null;
+      if (depSpinner) depSpinner.stop();
+    } catch (err) {
+      depsError = err.message || 'Dependency audit failed';
+      if (depSpinner) depSpinner.stop();
     }
   }
 
@@ -132,14 +154,49 @@ export async function scoreCommand(targetPath = '.', options = {}) {
   const grade = GRADES.find(g => score >= g.min);
 
   // ── 4. Print results ─────────────────────────────────────────────────────────
-  printScore(score, grade, {
-    secretDeduction, vulnDeduction, depDeduction,
-    secretCounts, vulnCounts, depCounts,
-    filesScanned, pm, runDeps
-  });
+  if (jsonMode) {
+    const redactedFindings = findings.map(f => redactFinding(
+      f.category === 'vulnerability' ? f : { ...f, category: f.category || 'secrets' }
+    ));
+    console.log(JSON.stringify({
+      target: absolutePath,
+      mode: 'quick',
+      score,
+      grade: grade.letter,
+      gradeLabel: grade.label,
+      filesScanned,
+      packageManager: pm?.name || null,
+      depsChecked: runDeps && !depsError,
+      ...(depsError ? { depsError } : {}),
+      deductions: {
+        secrets: secretDeduction,
+        vulnerabilities: vulnDeduction,
+        dependencies: depDeduction,
+      },
+      counts: {
+        secrets: secretFindings.length,
+        vulnerabilities: vulnFindings.length,
+        dependencies: depVulns.length,
+        bySeverity: {
+          secrets: secretCounts,
+          vulnerabilities: vulnCounts,
+          dependencies: depCounts,
+        },
+      },
+      findings: redactedFindings,
+      depVulns,
+    }, null, 2));
+  } else {
+    printScore(score, grade, {
+      secretDeduction, vulnDeduction, depDeduction,
+      secretCounts, vulnCounts, depCounts,
+      filesScanned, pm, runDeps, depsError
+    });
+  }
 
   // Exit 0 for A/B, exit 1 for C/D/F
-  process.exit(score >= 75 ? 0 : 1);
+  process.exitCode = score >= 75 ? 0 : 1;
+  return;
 }
 
 // =============================================================================
@@ -243,12 +300,15 @@ function printScore(score, grade, ctx) {
   // ── Row: Dependencies ─────────────────────────────────────────────────────────
   if (ctx.runDeps) {
     const depCount = Object.values(ctx.depCounts).reduce((a, b) => a + b, 0);
-    const depIcon = depCount === 0 ? chalk.green('✔') : chalk.red('✘');
-    const depLabel = ctx.pm ? `Dependencies  ` : 'Dependencies  ';
+    const depIcon = ctx.depsError ? chalk.yellow('⚠') : depCount === 0 ? chalk.green('✔') : chalk.red('✘');
+    const depLabel = 'Dependencies  ';
 
     let depStatus, depDeductStr;
 
-    if (!ctx.pm) {
+    if (ctx.depsError) {
+      depStatus  = chalk.yellow('audit failed');
+      depDeductStr = chalk.gray(`(${ctx.depsError})`);
+    } else if (!ctx.pm) {
       depStatus  = chalk.gray('no manifest');
       depDeductStr = chalk.gray('+0 deductions');
     } else if (depCount === 0) {
@@ -277,13 +337,13 @@ function printScore(score, grade, ctx) {
     console.log();
     const actions = [];
     if (Object.values(ctx.secretCounts).some(n => n > 0)) {
-      actions.push(chalk.white('  npx praxis-sec agent .') + chalk.gray('     # AI audit: classify + auto-fix secrets'));
+      actions.push(chalk.white('  npx praxis-sec fix quick .') + chalk.gray(' # Auto-fix exposed secrets (rewrites source + writes .env)'));
     }
     if (Object.values(ctx.vulnCounts).some(n => n > 0)) {
-      actions.push(chalk.white('  npx praxis-sec agent .') + chalk.gray('     # AI audit: classify + fix suggestions'));
+      actions.push(chalk.white('  npx praxis-sec fix .') + chalk.gray('      # LLM-guided fixes: scan → plan → diff → verify'));
     }
     if (ctx.runDeps && Object.values(ctx.depCounts).some(n => n > 0) && ctx.pm) {
-      actions.push(chalk.white(`  npx praxis-sec deps .`) + chalk.gray('      # See full dependency CVE details'));
+      actions.push(chalk.white(`  npx praxis-sec intel deps .`) + chalk.gray(' # See full dependency CVE details'));
     }
     if (actions.length > 0) {
       console.log(chalk.gray('  Fix issues:'));
@@ -299,7 +359,6 @@ function printScore(score, grade, ctx) {
   }
 
   console.log(chalk.cyan('='.repeat(60)));
-  console.log(chalk.gray('  Share your score & track trends: ') + chalk.cyan(''));
   console.log();
 }
 
@@ -315,136 +374,4 @@ function formatCounts(counts) {
 // INTERNAL SCAN (no subprocess — import patterns directly)
 // =============================================================================
 
-const ALL_PATTERNS = [...SECRET_PATTERNS, ...SECURITY_PATTERNS];
-
-/**
- * Find all scannable files (same logic as scan.js, without test-exclusion
- * and without .praxisignore loading — score is a quick overview).
- */
-async function findFiles(rootPath) {
-  const globIgnore = Array.from(SKIP_DIRS).map(dir => `**/${dir}/**`);
-
-  const files = await fg('**/*', {
-    cwd: rootPath,
-    absolute: true,
-    onlyFiles: true,
-    ignore: globIgnore,
-    dot: true
-  });
-
-  const filtered = [];
-
-  for (const file of files) {
-    const ext = path.extname(file).toLowerCase();
-    if (SKIP_EXTENSIONS.has(ext)) continue;
-    if (SKIP_FILENAMES.has(path.basename(file))) continue;
-
-    const basename = path.basename(file);
-    if (basename.endsWith('.min.js') || basename.endsWith('.min.css')) continue;
-
-    // Load and respect .praxisignore
-    if (isIgnoredByFile(file, rootPath)) continue;
-
-    try {
-      const stats = fs.statSync(file);
-      if (stats.size > MAX_FILE_SIZE) continue;
-    } catch {
-      continue;
-    }
-
-    filtered.push(file);
-  }
-
-  return filtered;
-}
-
-// Cache ignore patterns per root to avoid re-reading the file thousands of times
-const _ignoreCache = new Map();
-
-function loadIgnorePatterns(rootPath) {
-  if (_ignoreCache.has(rootPath)) return _ignoreCache.get(rootPath);
-
-  const ignorePath = path.join(rootPath, '.praxisignore');
-  let patterns = [];
-
-  if (fs.existsSync(ignorePath)) {
-    try {
-      patterns = fs.readFileSync(ignorePath, 'utf-8')
-        .split('\n')
-        .map(l => l.trim())
-        .filter(l => l && !l.startsWith('#'));
-    } catch {
-      // ignore read error
-    }
-  }
-
-  _ignoreCache.set(rootPath, patterns);
-  return patterns;
-}
-
-function isIgnoredByFile(filePath, rootPath) {
-  const patterns = loadIgnorePatterns(rootPath);
-  if (patterns.length === 0) return false;
-
-  const relPath = path.relative(rootPath, filePath).replace(/\\/g, '/');
-
-  return patterns.some(pattern => {
-    if (pattern.endsWith('/')) {
-      return relPath.startsWith(pattern) || relPath.includes('/' + pattern);
-    }
-    const escaped = pattern
-      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-      .replace(/\*/g, '[^/]*')
-      .replace(/\?/g, '[^/]');
-    return new RegExp(`(^|/)${escaped}($|/)`).test(relPath);
-  });
-}
-
-/**
- * Scan a single file and return normalized findings.
- * Same algorithm as scan.js — inline here to avoid circular dependency
- * (scan.js has process.exit() side effects).
- */
-function scanFile(filePath) {
-  const findings = [];
-
-  try {
-    const content = fs.readFileSync(filePath, 'utf-8');
-    const lines = content.split('\n');
-
-    for (let lineNum = 0; lineNum < lines.length; lineNum++) {
-      const line = lines[lineNum];
-
-      if (/praxis-ignore/i.test(line)) continue;
-
-      for (const pattern of ALL_PATTERNS) {
-        pattern.pattern.lastIndex = 0;
-
-        let match;
-        while ((match = pattern.pattern.exec(line)) !== null) {
-          if (isDocumentedSecretExample(pattern.name, match[0])) continue;
-          if (pattern.requiresEntropyCheck && !isHighEntropyMatch(match[0])) {
-            continue;
-          }
-
-          findings.push({
-            line: lineNum + 1,
-            severity: pattern.severity,
-            category: pattern.category || 'secret',
-          });
-        }
-      }
-    }
-  } catch {
-    // Skip unreadable files
-  }
-
-  // Deduplicate: same (line, severity, category)
-  const seen = new Set();
-  return findings.filter(f => {
-    const key = `${f.line}:${f.severity}:${f.category}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-}
+const ALL_PATTERNS = [...SECRET_PATTERNS, ...getLightweightCodePatterns()];

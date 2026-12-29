@@ -36,35 +36,35 @@ const CWE_MAP = {
   'CWE-918': { soc2: ['CC6.1', 'CC6.6'], iso27001: ['A.8.20', 'A.8.28'], nistAiRmf: [] },
 };
 
-// OWASP Agentic → NIST AI RMF mapping (agent-specific)
+// OWASP Agentic → compliance control mapping (aligned to OWASP Top 10 for Agentic Applications)
 const AGENTIC_MAP = {
   'ASI01': { soc2: ['CC6.1', 'CC7.2'], iso27001: ['A.8.28', 'A.8.9'], nistAiRmf: ['MAP 1.5', 'MEASURE 2.6', 'MANAGE 2.2'] },
   'ASI02': { soc2: ['CC6.1', 'CC6.3'], iso27001: ['A.8.2', 'A.8.9'], nistAiRmf: ['MAP 1.5', 'GOVERN 1.4', 'MANAGE 2.2'] },
   'ASI03': { soc2: ['CC6.3'], iso27001: ['A.8.2', 'A.5.15'], nistAiRmf: ['GOVERN 1.4', 'MAP 3.4'] },
   'ASI04': { soc2: ['CC6.6', 'CC7.1'], iso27001: ['A.5.19', 'A.5.21'], nistAiRmf: ['MAP 1.5', 'GOVERN 6.1'] },
-  'ASI05': { soc2: ['CC6.1', 'CC7.1'], iso27001: ['A.8.28', 'A.8.9'], nistAiRmf: ['MAP 1.5'] },
-  'ASI06': { soc2: ['CC6.1'], iso27001: ['A.8.11'], nistAiRmf: ['MEASURE 2.6', 'MANAGE 2.2'] },
+  'ASI05': { soc2: ['CC6.1', 'CC7.1'], iso27001: ['A.8.28', 'A.8.9'], nistAiRmf: ['MAP 1.5', 'MEASURE 2.7'] },
+  'ASI06': { soc2: ['CC6.1', 'CC7.1'], iso27001: ['A.8.11', 'A.8.28'], nistAiRmf: ['MEASURE 2.6', 'MANAGE 2.2'] },
   'ASI07': { soc2: ['CC6.1', 'CC6.7'], iso27001: ['A.8.20', 'A.8.24'], nistAiRmf: ['MAP 1.5'] },
   'ASI08': { soc2: ['CC7.4', 'CC7.5'], iso27001: ['A.5.30'], nistAiRmf: ['MANAGE 4.1'] },
-  'ASI09': { soc2: ['CC6.2'], iso27001: ['A.8.5', 'A.5.15'], nistAiRmf: ['GOVERN 1.7'] },
+  'ASI09': { soc2: ['CC6.2', 'CC7.4'], iso27001: ['A.8.5', 'A.5.15'], nistAiRmf: ['GOVERN 1.7', 'MANAGE 2.2'] },
   'ASI10': { soc2: ['CC7.2', 'CC7.4'], iso27001: ['A.8.9', 'A.5.30'], nistAiRmf: ['MANAGE 2.2', 'MANAGE 4.1'] },
 };
 
 // =============================================================================
-// OWASP AGENTIC AI TOP 10 (December 2025)
+// OWASP TOP 10 FOR AGENTIC APPLICATIONS (2026)
 // =============================================================================
 
 const OWASP_AGENTIC_TOP_10 = {
-  ASI01: { id: 'ASI01', title: 'Agent Goal Hijacking',          description: 'Manipulation of agent objectives through prompt injection, memory poisoning, or instruction override.' },
-  ASI02: { id: 'ASI02', title: 'Tool Misuse',                   description: 'Agent uses tools in unintended or dangerous ways — shell execution, file deletion, network access beyond scope.' },
-  ASI03: { id: 'ASI03', title: 'Privilege Abuse',               description: 'Agent operates with excessive permissions — writes outside project, accesses secrets, escalates access.' },
-  ASI04: { id: 'ASI04', title: 'Agentic Supply Chain',          description: 'Compromised skills, MCP servers, or tool packages that the agent depends on.' },
-  ASI05: { id: 'ASI05', title: 'Memory & Context Poisoning',    description: 'Malicious data persisted in agent memory, rules files, or context that survives sessions.' },
-  ASI06: { id: 'ASI06', title: 'Uncontrolled Data Exposure',    description: 'Agent leaks code, secrets, or PII through tool outputs, logs, or external API calls.' },
-  ASI07: { id: 'ASI07', title: 'Insecure Communication',        description: 'Unencrypted MCP transport, HTTP model endpoints, or plaintext inter-agent messaging.' },
-  ASI08: { id: 'ASI08', title: 'Missing Human Oversight',       description: 'Agent takes destructive or irreversible actions without user confirmation — proactive mode risks.' },
-  ASI09: { id: 'ASI09', title: 'Weak Identity & Auth',          description: 'Agent sessions without authentication, shared API keys, or no audit trail of actions.' },
-  ASI10: { id: 'ASI10', title: 'Rogue Agent Behavior',          description: 'Agent deviates from intended behavior — self-modification, stealth mode, output suppression.' },
+  ASI01: { id: 'ASI01', title: 'Agent Goal Hijack',                  description: 'Manipulation of agent objectives through direct/indirect prompt injection or instruction override.' },
+  ASI02: { id: 'ASI02', title: 'Tool Misuse & Exploitation',         description: 'Agent uses tools in unintended or dangerous ways — shell execution, file deletion, or network abuse beyond scope.' },
+  ASI03: { id: 'ASI03', title: 'Identity & Privilege Abuse',         description: 'Agent operates with excessive or confused-deputy privileges, credential forwarding, or unauthorized cross-tenant access.' },
+  ASI04: { id: 'ASI04', title: 'Agentic Supply Chain Vulnerabilities', description: 'Compromised, unpinned, or unverified skills, MCP servers, prompts, models, or tool packages.' },
+  ASI05: { id: 'ASI05', title: 'Unexpected Code Execution (RCE)',    description: 'Agent autonomously writes, deserializes, or executes untrusted code or remote payloads without sandboxing.' },
+  ASI06: { id: 'ASI06', title: 'Memory & Context Poisoning',         description: 'Malicious instructions or fabricated facts persisted in agent memory, rules files, or RAG stores across sessions.' },
+  ASI07: { id: 'ASI07', title: 'Insecure Inter-Agent Communication', description: 'Unencrypted, unauthenticated, or untrusted agent-to-agent delegation, MCP transport, or message passing.' },
+  ASI08: { id: 'ASI08', title: 'Cascading Failures',                 description: 'Runaway retries, recursive agent spawning, or lack of circuit-breakers/oversight causing blast-radius propagation.' },
+  ASI09: { id: 'ASI09', title: 'Human-Agent Trust Exploitation',     description: 'Over-reliance or stealth deception causing humans to blind-approve risky actions or suppress audit trails.' },
+  ASI10: { id: 'ASI10', title: 'Rogue Agents',                       description: 'Agents operating outside authorized boundaries via self-modification, stealth execution, or unmonitored persistence.' },
 };
 
 /**
@@ -73,8 +73,12 @@ const OWASP_AGENTIC_TOP_10 = {
  * @param {object} finding
  * @returns {object} — finding with agenticRisk attached (or unchanged)
  */
+function normalizeOwaspAsi(owasp) {
+  return String(owasp || '').replace(/^(ASI)-(\d+)/i, '$1$2').toUpperCase();
+}
+
 export function enrichAgenticRisk(finding) {
-  const owasp = finding.owasp;
+  const owasp = normalizeOwaspAsi(finding.owasp);
   if (!owasp || !OWASP_AGENTIC_TOP_10[owasp]) return finding;
 
   const risk = OWASP_AGENTIC_TOP_10[owasp];
@@ -94,7 +98,7 @@ export function enrichAgenticRisk(finding) {
 export function getAgenticSummary(findings) {
   const counts = {};
   for (const f of findings) {
-    const owasp = f.owasp;
+    const owasp = normalizeOwaspAsi(f.owasp);
     if (owasp && OWASP_AGENTIC_TOP_10[owasp]) {
       counts[owasp] = (counts[owasp] || 0) + 1;
     }
@@ -138,7 +142,8 @@ export function mapFindingToCompliance(finding) {
   }
 
   // Map from OWASP Agentic
-  const owasp = finding.owasp || finding.OWASP;
+  const rawOwasp = finding.owasp || finding.OWASP;
+  const owasp = rawOwasp ? String(rawOwasp).replace(/^(ASI)-(\d+)/i, '$1$2').toUpperCase() : '';
   if (owasp && AGENTIC_MAP[owasp]) {
     const m = AGENTIC_MAP[owasp];
     m.soc2.forEach(c => result.soc2.add(c));

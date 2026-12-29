@@ -2,7 +2,7 @@
 
 The extension runs the Praxis CLI and displays its findings as diagnostics.
 Its version is independent of the CLI: this source release prepares extension
-1.0.1 for use with CLI 1.2.4 or newer.
+1.3.0 for use with CLI 3.0.0 or newer.
 
 ## Availability
 
@@ -17,6 +17,7 @@ a VSIX. See [CLI installation](../README.md#install).
 - **Praxis: Scan Current File** scans the containing workspace with dependency
   auditing and AI classification disabled, then selects diagnostics for the file.
 - **Praxis: Show Report** opens the most recent workspace report.
+- **Quick Fix (`praxis-ignore`)** offers an inline code action to suppress a diagnostic on its matched line with a language-appropriate trailing `praxis-ignore` comment.
 - **Auto-scan on save** uses the same workspace scan and file selection. It reads
   saved content on disk and can be costly for large projects; disable it if needed.
 
@@ -31,8 +32,9 @@ resolved locally. Windows npm launchers resolve to the CLI's JavaScript entry po
 | --- | --- | --- |
 | `praxis.autoScanOnSave` | `true` | Scan saved files through their workspace |
 | `praxis.severity` | `medium` | Minimum diagnostic severity |
-| `praxis.showInlineHints` | `true` | Show inline hints |
+| `praxis.showInlineHints` | `true` | Enable/disable inline editor diagnostics |
 | `praxis.deep` | `false` | Request provider-backed deep analysis for workspace scans |
+| `praxis.noAi` | `false` | Pass `--no-ai` when scanning to skip LLM classification |
 | `praxis.cliPath` | empty | CLI executable or JavaScript entry point; empty uses npx without installation |
 
 The report view escapes finding text and restricts remote content with a

@@ -60,7 +60,8 @@ export async function hooksCommand(action = 'install', _options = {}) {
     case 'status':  return status();
     default:
       console.error(chalk.red(`Unknown action: ${action}. Use: install | remove | status`));
-      process.exit(1);
+      process.exitCode = 1;
+      return;
   }
 }
 
@@ -76,7 +77,8 @@ function install() {
     const src = path.join(PKG_HOOK_DIR, script);
     if (!fs.existsSync(src)) {
       console.error(chalk.red(`Hook script not found: ${src}. Try reinstalling praxis.`));
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
   }
 
@@ -90,7 +92,8 @@ function install() {
     }
   } catch (err) {
     console.error(chalk.red(`Failed to copy hook scripts to ${STABLE_HOOK_DIR}: ${err.message}`));
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   // ── 2. Register stable paths in ~/.claude/settings.json ───────────────────

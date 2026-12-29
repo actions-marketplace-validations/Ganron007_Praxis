@@ -27,6 +27,16 @@ assert.ok(fs.existsSync(path.join(root, `docs/RELEASE-${version}.md`)), 'Release
 
 npm(['test']);
 npm(['run', 'lint']);
+execFileSync('git', ['diff', '--check'], { cwd: root, stdio: 'inherit' });
+const findStrayPraxis = (dir) => {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.name === '.praxis') throw new Error(`Stray .praxis artifact directory in source tree: ${full}`);
+    if (entry.name !== 'node_modules') findStrayPraxis(full);
+  }
+};
+findStrayPraxis(path.join(root, 'cli'));
 npm(['audit', '--omit=dev', '--audit-level=moderate']);
 npm(['run', 'test:determinism']);
 const report = JSON.parse(execFileSync(process.execPath,

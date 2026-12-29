@@ -1,6 +1,6 @@
 {
   "name": "praxis",
-  "version": "3.0.1",
+  "version": "3.7.0",
   "description": "Praxis security workflows: 28 local scanners, reviewed fixes, optional LLM analysis, and CI gates. Requires a preinstalled CLI.",
   "homepage": "https://github.com/Ganron007/Praxis",
   "skills": [
@@ -8,7 +8,7 @@
     "skills/praxis-scan",
     "skills/praxis-score",
     "skills/praxis-baseline",
-    "skills/praxis-red-team",
+    "skills/praxis-scan-ai",
     "skills/praxis-fix",
     "skills/praxis-deep",
     "skills/praxis-ci",

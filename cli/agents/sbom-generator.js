@@ -8,6 +8,8 @@
 
 import fs from 'fs';
 import path from 'path';
+import { randomUUID } from 'crypto';
+import { toolVersion } from '../core/version.js';
 
 export class SBOMGenerator {
   /**
@@ -123,7 +125,7 @@ export class SBOMGenerator {
         tools: [{
           vendor: 'praxis',
           name: 'praxis',
-          version: '1.0.0',
+          version: toolVersion(),
         }],
         component: projectMeta,
         // EU CRA: supplier identification
@@ -177,7 +179,7 @@ export class SBOMGenerator {
   /**
    * Generate SBOM and write to file.
    */
-  generateToFile(rootPath, outputPath, format = 'cyclonedx') {
+  generateToFile(rootPath, outputPath, _format = 'cyclonedx') {
     const bom = this.generate(rootPath);
     const output = JSON.stringify(bom, null, 2);
     fs.writeFileSync(outputPath, output);
@@ -255,10 +257,7 @@ export class SBOMGenerator {
   }
 
   uuid() {
-    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
-      const r = Math.random() * 16 | 0;
-      return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
-    });
+    return randomUUID();
   }
 }
 

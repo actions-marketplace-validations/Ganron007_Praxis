@@ -25,21 +25,25 @@ export const controls = [
   { id: 'MG-4.1-GAI', title: 'Manage: ongoing monitoring',              description: 'Continuous monitoring for new GenAI risks post-deployment.' },
 ];
 
+import { isAiContextFinding } from '../ai-context.js';
+
 export function mapFinding(finding) {
   const ids = new Set();
   const cwe = finding.cwe || '';
-  const owasp = finding.owasp || '';
+  const owasp = String(finding.owasp || '').replace(/^(ASI)-(\d+)/i, '$1$2').toUpperCase();
   const cat = finding.category || '';
   const rule = (finding.rule || '').toLowerCase();
   const title = (finding.title || '').toLowerCase();
+  const text = `${rule} ${title}`;
+  const aiCtx = isAiContextFinding(finding);
 
-  if (cat === 'agentic' || /agent.?config|\.cursorrules|CLAUDE\.md|\.windsurfrules/.test(rule + title)) { ids.add('GV-1.3-GAI'); ids.add('GV-4.1-GAI'); }
-  if (/prompt.?inject|jailbreak/.test(rule + title) || owasp === 'ASI01') { ids.add('MP-5.1-GAI'); ids.add('MS-2.7-GAI'); }
-  if (owasp === 'ASI05' || /poison|tamper|memory|rag\b|embedding/.test(rule + title)) ids.add('MP-5.1-GAI');
-  if (cat === 'llm' && /toxic|harm|unsafe/.test(rule + title)) { ids.add('MP-2.3-GAI'); ids.add('MS-2.6-GAI'); }
-  if (cat === 'secrets' || cwe === 'CWE-200' || cwe === 'CWE-312' || cwe === 'CWE-798' || owasp === 'ASI06') { ids.add('MG-2.2-GAI'); ids.add('MS-2.10-GAI'); }
-  if (cat === 'supply-chain' || cat === 'deps' || owasp === 'ASI04') ids.add('MG-3.2-GAI');
-  if (/mcp|tool.?poison/.test(rule + title) || owasp === 'ASI08' || owasp === 'ASI10') ids.add('MG-4.1-GAI');
+  if (cat === 'agentic' || cat === 'agent-config' || /agent.?config|\.cursorrules|claude\.md|\.windsurfrules/.test(text)) { ids.add('GV-1.3-GAI'); ids.add('GV-4.1-GAI'); }
+  if (/prompt.?inject|jailbreak/.test(text) || owasp === 'ASI01') { ids.add('MP-5.1-GAI'); ids.add('MS-2.7-GAI'); }
+  if (owasp === 'ASI06' || /poison|tamper|memory|rag\b|embedding/.test(text)) ids.add('MP-5.1-GAI');
+  if (cat === 'llm' && /toxic|harm|unsafe/.test(text)) { ids.add('MP-2.3-GAI'); ids.add('MS-2.6-GAI'); }
+  if (aiCtx && (cat === 'secrets' || cat === 'history' || cat === 'git-history' || cwe === 'CWE-200' || cwe === 'CWE-312' || cwe === 'CWE-798')) { ids.add('MG-2.2-GAI'); ids.add('MS-2.10-GAI'); }
+  if ((cat === 'supply-chain' && aiCtx) || (cat === 'deps' && aiCtx) || owasp === 'ASI04') ids.add('MG-3.2-GAI');
+  if (/mcp|tool.?poison/.test(text) || owasp === 'ASI05' || owasp === 'ASI08' || owasp === 'ASI09' || owasp === 'ASI10') ids.add('MG-4.1-GAI');
 
   return [...ids];
 }

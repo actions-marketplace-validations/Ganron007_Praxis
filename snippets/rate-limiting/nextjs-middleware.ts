@@ -57,36 +57,34 @@ interface RateLimitEntry {
   resetTime: number;
 }
 
-// Simple in-memory store (use Redis for production)
+// NOTE: Do NOT use in-memory Maps or setInterval() in Edge Runtime / serverless middleware —
+// state is not shared across edge isolates and background intervals can leak. Use Redis/Upstash in production.
 const rateLimitStore = new Map<string, RateLimitEntry>();
 
-// Clean up old entries periodically
-setInterval(() => {
-  const now = Date.now();
+function pruneExpired(now: number) {
   for (const [key, entry] of rateLimitStore.entries()) {
     if (entry.resetTime < now) {
       rateLimitStore.delete(key);
     }
   }
-}, 60000); // Clean every minute
+}
 
 // =============================================================================
 // RATE LIMIT LOGIC
 // =============================================================================
 
 function getClientIP(request: NextRequest): string {
-  // Check various headers for the real IP
+  // Prefer platform-verified IP where available; X-Forwarded-For can be spoofed unless set by your trusted proxy
   const forwarded = request.headers.get('x-forwarded-for');
-  if (forwarded) {
+  if (forwarded && process.env.TRUST_PROXY === '1') {
     return forwarded.split(',')[0].trim();
   }
 
   const realIP = request.headers.get('x-real-ip');
-  if (realIP) {
+  if (realIP && process.env.TRUST_PROXY === '1') {
     return realIP;
   }
 
-  // Fallback
   return 'unknown';
 }
 
@@ -96,6 +94,9 @@ function checkRateLimit(
   windowSeconds: number
 ): { allowed: boolean; remaining: number; resetTime: number } {
   const now = Date.now();
+  if (rateLimitStore.size > 1000) {
+    pruneExpired(now);
+  }
   const key = `ratelimit:${ip}`;
   const windowMs = windowSeconds * 1000;
 

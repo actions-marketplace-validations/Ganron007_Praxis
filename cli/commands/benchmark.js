@@ -24,17 +24,8 @@ import ora from 'ora';
 import { buildOrchestrator } from '../agents/index.js';
 import { ScoringEngine } from '../agents/scoring-engine.js';
 import { runDepsAudit } from './deps.js';
-import {
-  SECRET_PATTERNS,
-  SKIP_DIRS,
-  SKIP_EXTENSIONS,
-  SKIP_FILENAMES,
-  MAX_FILE_SIZE,
-  loadGitignorePatterns
-} from '../utils/patterns.js';
-import { isHighEntropyMatch, getConfidence, isDocumentedSecretExample } from '../utils/entropy.js';
+import { discoverProjectFiles, scanFileSecrets } from '../core/scanner.js';
 import * as output from '../utils/output.js';
-import fg from '../core/glob.js';
 
 // =============================================================================
 // INDUSTRY BENCHMARKS (aggregated from public research)
@@ -122,48 +113,30 @@ export async function benchmarkCommand(targetPath = '.', options = {}) {
 
   if (!fs.existsSync(absolutePath)) {
     output.error(`Path does not exist: ${absolutePath}`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   const projectName = path.basename(absolutePath);
 
-  console.log();
-  output.header('Security Benchmark');
-  console.log(chalk.gray(`  Comparing ${projectName} against industry averages\n`));
+  const machineOutput = !!options.json;
+
+  if (!machineOutput) {
+    console.log();
+    output.header('Security Benchmark');
+    console.log(chalk.gray(`  Comparing ${projectName} against industry averages\n`));
+  }
 
   const startTime = Date.now();
 
   // ── Scan ──────────────────────────────────────────────────────────────────
-  const spinner = ora({ text: 'Running full security scan for benchmark...', color: 'cyan' }).start();
+  const spinner = machineOutput ? null : ora({ text: 'Running full security scan for benchmark...', color: 'cyan' }).start();
 
   const allFiles = await findFiles(absolutePath);
   const secretFindings = [];
 
   for (const file of allFiles) {
-    try {
-      const content = fs.readFileSync(file, 'utf-8');
-      const lines = content.split('\n');
-      for (let lineNum = 0; lineNum < lines.length; lineNum++) {
-        const line = lines[lineNum];
-        if (/praxis-ignore/i.test(line)) continue;
-        for (const pattern of SECRET_PATTERNS) {
-          pattern.pattern.lastIndex = 0;
-          let match;
-          while ((match = pattern.pattern.exec(line)) !== null) {
-            if (isDocumentedSecretExample(pattern.name, match[0])) continue;
-            if (pattern.requiresEntropyCheck && !isHighEntropyMatch(match[0])) continue;
-            secretFindings.push({
-              file, line: lineNum + 1, column: match.index + 1,
-              matched: match[0], severity: pattern.severity,
-              category: pattern.category || 'secrets',
-              rule: pattern.name, title: pattern.name.replace(/_/g, ' '),
-              description: pattern.description,
-              confidence: getConfidence(pattern, match[0]),
-            });
-          }
-        }
-      }
-    } catch { /* skip */ }
+    secretFindings.push(...scanFileSecrets(file, { file, defaultCategory: 'secrets', dedupBy: 'none' }));
   }
 
   const orchestrator = buildOrchestrator();
@@ -175,7 +148,7 @@ export async function benchmarkCommand(targetPath = '.', options = {}) {
     depVulns = depResult.vulns || [];
   } catch { /* skip */ }
 
-  spinner.stop();
+  if (spinner) spinner.stop();
 
   // ── Score ─────────────────────────────────────────────────────────────────
   const seen = new Set();
@@ -217,7 +190,8 @@ export async function benchmarkCommand(targetPath = '.', options = {}) {
       depVulns: depVulns.length,
       duration: `${duration}s`,
     }, null, 2));
-    process.exit(0);
+    process.exitCode = 0;
+    return;
   }
 
   // ── Display ───────────────────────────────────────────────────────────────
@@ -279,7 +253,7 @@ export async function benchmarkCommand(targetPath = '.', options = {}) {
   console.log(chalk.gray(`  Scanned in ${duration}s | ${allFiles.length} files | ${allFindings.length} findings | ${depVulns.length} dep CVEs`));
   console.log();
 
-  process.exit(0);
+  process.exitCode = 0;
 }
 
 // =============================================================================
@@ -309,20 +283,5 @@ function printScoreBar(label, score, grade) {
 }
 
 async function findFiles(rootPath) {
-  const globIgnore = Array.from(SKIP_DIRS).map(dir => `**/${dir}/**`);
-  const gitignoreGlobs = loadGitignorePatterns(rootPath);
-  globIgnore.push(...gitignoreGlobs);
-
-  const files = await fg('**/*', {
-    cwd: rootPath, absolute: true, onlyFiles: true, ignore: globIgnore, dot: true,
-  });
-
-  return files.filter(file => {
-    const ext = path.extname(file).toLowerCase();
-    if (SKIP_EXTENSIONS.has(ext)) return false;
-    if (SKIP_FILENAMES.has(path.basename(file))) return false;
-    if (path.basename(file).endsWith('.min.js') || path.basename(file).endsWith('.min.css')) return false;
-    try { if (fs.statSync(file).size > MAX_FILE_SIZE) return false; } catch { return false; }
-    return true;
-  });
+  return discoverProjectFiles(rootPath, { includeTests: true });
 }

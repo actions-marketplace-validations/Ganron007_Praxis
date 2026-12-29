@@ -12,12 +12,12 @@
  *   6. Logs every change to .praxis/fixes.jsonl
  *
  * USAGE:
- *   praxis agent [path]              Interactive fix loop
- *   praxis agent . --plan-only       Generate plans, never write
- *   praxis agent . --severity high   Only fix high+ severity
- *   praxis agent . --branch fixes    Create a branch, commit per file
- *   praxis agent . --pr              After fixing, push and open a PR
- *   praxis agent . --provider deepseek-flash
+ *   praxis fix [path]                Interactive fix loop
+ *   praxis fix . --plan-only         Generate plans, never write
+ *   praxis fix . --severity high     Only fix high+ severity
+ *   praxis fix . --branch fixes      Create a branch, commit per file
+ *   praxis fix . --pr                After fixing, push and open a PR
+ *   praxis fix . --provider deepseek-flash
  *
  * SAFETY:
  *   - Refuses to operate on a dirty git tree (use --allow-dirty to override)
@@ -36,14 +36,14 @@ import { createInterface } from 'readline';
 const __filename = fileURLToPath(import.meta.url); // praxis-ignore — module's own path via import.meta.url, not user input
 const __dirname = dirname(__filename);
 const praxisDir = path.resolve(__dirname, '../..');
-import { execFileSync } from 'child_process';
+import { execFileSafe } from '../core/safe-exec.js';
 import chalk from 'chalk';
 import ora from 'ora';
 import { autoDetectProvider } from '../providers/llm-provider.js';
 import { auditCommand } from './audit.js';
 import { ASTParser } from '../core/ast/index.js';
 import * as output from '../utils/output.js';
-import { validatePlan, applyPlan, restoreSnapshots, isProtectedFixPath } from '../core/fix-plan.js';
+import { validatePlan, applyPlan, restoreSnapshots, isProtectedFixPath, appendFixLedger } from '../core/fix-plan.js';
 
 const SEV_RANK   = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
 const FIX_LOG_DIR  = '.praxis';
@@ -53,132 +53,9 @@ const FIX_LOG_FILE = 'fixes.jsonl';
 // MAIN
 // =============================================================================
 
-export async function agentFixCommand(targetPath = '.', options = {}) {
-  const root = path.resolve(targetPath);
+// ── Extracted per-file fix phase (CODE-01 decomposition; verbatim move) ─────
+async function processFileFix({ provider, root, filePath, fileFindings, idx, options, branchCreated }) {
 
-  if (!fs.existsSync(root)) {
-    output.error(`Path does not exist: ${root}`);
-    process.exit(1);
-  }
-
-  console.log();
-  output.header('Praxis — Security Agent');
-  console.log(chalk.gray('  I will scan, plan each fix, ask before changing anything,'));
-  console.log(chalk.gray('  and verify the fix worked. You stay in control.'));
-  console.log();
-
-  // ── Git safety check ─────────────────────────────────────────────────────
-  const initialBranch = getCurrentBranch(root);
-  if (!options.allowDirty) {
-    const state = checkGitState(root);
-    if (state === 'not-a-repo') {
-      console.log(chalk.yellow('  Note: this is not a git repository.'));
-      console.log(chalk.gray('  Changes cannot be reverted automatically.'));
-      if (options.ci) {
-        console.log(chalk.gray('  CI mode active: automatically continuing.'));
-      } else {
-        const ok = await confirm('  Continue anyway?');
-        if (!ok) { console.log(chalk.gray('  Aborted.\n')); return; }
-      }
-    } else if (state === 'dirty') {
-      output.error('Working tree has uncommitted changes.');
-      console.log(chalk.gray('  Commit or stash first, or pass --allow-dirty.'));
-      process.exit(1);
-    }
-  }
-
-  // ── Optional branch isolation ────────────────────────────────────────────
-  let branchCreated = null;
-  if (options.branch) {
-    if (!initialBranch) {
-      console.log(chalk.yellow('  --branch requires a git repository. Skipping branch creation.'));
-    } else {
-      const stamp      = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
-      const branchName = options.branch === true
-        ? `praxis/fixes-${stamp}`
-        : String(options.branch);
-      try {
-        execFileSync('git', ['checkout', '-b', branchName], { cwd: root, stdio: 'pipe' });
-        branchCreated = branchName;
-        console.log(chalk.gray(`  Branch: ${chalk.cyan(branchName)}`));
-      } catch (err) {
-        output.error(`Could not create branch ${branchName}: ${err.message}`);
-        process.exit(1);
-      }
-    }
-  }
-
-  // ── Load LLM provider ────────────────────────────────────────────────────
-  const provider = autoDetectProvider(root, {
-    provider: options.provider,
-    model:    options.model,
-    think:    options.think || false,
-  });
-  if (!provider) {
-    output.error('No LLM provider available.');
-    console.log(chalk.gray('  Set one of: DEEPSEEK_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, MOONSHOT_API_KEY, XAI_API_KEY'));
-    process.exit(1);
-  }
-  console.log(chalk.gray(`  Provider: ${chalk.cyan(provider.name)}`));
-
-  if (options.sandbox) {
-    console.log(chalk.gray('  Sandbox:  ' + chalk.green('active') + ' (verifying fixes in Docker container)'));
-  }
-
-  // ── Run the scan ─────────────────────────────────────────────────────────
-  const scanSpinner = ora({ text: 'Scanning for issues...', color: 'cyan' }).start();
-  let scanResult;
-  try {
-    scanResult = await auditCommand(root, { _agenticInner: true, deep: false, deps: false, noAi: true });
-    if (!scanResult || scanResult.scanComplete !== true) throw new Error('Initial scan incomplete; refusing to generate fixes');
-  } catch (err) {
-    scanSpinner.fail('Scan failed');
-    output.error(err.message);
-    process.exit(1);
-  }
-  scanSpinner.stop();
-
-  // ── Filter findings ──────────────────────────────────────────────────────
-  const minSev  = options.severity || 'low';
-  const minRank = SEV_RANK[minSev] ?? 1;
-
-  const findings = (scanResult.findings ?? []).filter(f => {
-    if (!f.file) return false;
-    if ((SEV_RANK[f.severity] ?? 0) < minRank) return false;
-    const rel = f.file.replace(/\\/g, '/');
-    if (isProtectedFixPath(rel)) return false;
-    const abs = path.resolve(root, f.file);
-    return fs.existsSync(abs);
-  });
-
-  if (findings.length === 0) {
-    output.success('No fixable findings at the requested severity.');
-    console.log();
-    return;
-  }
-
-  // ── Group by file ────────────────────────────────────────────────────────
-  const byFile = new Map();
-  for (const f of findings) {
-    const list = byFile.get(f.file) ?? [];
-    list.push(f);
-    byFile.set(f.file, list);
-  }
-
-  console.log(chalk.cyan(`  Found ${findings.length} fixable finding(s) across ${byFile.size} file(s)`));
-  console.log();
-
-  // ── Fix loop ─────────────────────────────────────────────────────────────
-  const applied = []; // { file, plan, verified }
-  const skipped = []; // { file, findings, reason }
-  let stopped   = false;
-  let i         = 0;
-
-  for (const [filePath, fileFindings] of byFile) {
-    i++;
-    if (stopped) break;
-
-    const idx = `[${i}/${byFile.size}]`;
     console.log();
     console.log(chalk.bold(`  ${idx} ${chalk.cyan(filePath)} ${chalk.gray(`— ${fileFindings.length} finding(s)`)}`));
     for (const f of fileFindings) {
@@ -208,20 +85,22 @@ export async function agentFixCommand(targetPath = '.', options = {}) {
         const detail = describePlanFailure(planResult);
         console.log(chalk.yellow(`      ${detail.message}`));
         logFailure(root, { timestamp: new Date().toISOString(), file: filePath, findings: fileFindings.map(f => ({ title: f.title, line: f.line, rule: f.rule })), ...planResult });
-        skipped.push({ file: filePath, findings: fileFindings, reason: detail.reason });
-        finalPlan = null;
-        break;
+        return { skippedEntry: { file: filePath, findings: fileFindings, reason: detail.reason } };
       }
       const plan = planResult.plan;
 
       // Validate (allows new safe files like .env.example)
-      const validation = validatePlan(root, plan);
+      const validation = validatePlan(root, plan, { targetFile: filePath });
       if (!validation.ok) {
         console.log(chalk.yellow(`      Plan invalid: ${validation.reason}`));
         logFailure(root, { timestamp: new Date().toISOString(), file: filePath, findings: fileFindings.map(f => ({ title: f.title, line: f.line, rule: f.rule })), reason: 'validation-rejected', detail: validation.reason, plan });
-        skipped.push({ file: filePath, findings: fileFindings, reason: `plan-invalid: ${validation.reason}` });
-        finalPlan = null;
-        break;
+        // Feed the rejection back as retry evidence instead of giving up on
+        // the first malformed plan — the ladder already supports evidence.
+        if (attempt < maxAttempts) {
+          retryEvidence = `Your previous plan was rejected by validation: ${validation.reason}. Return a corrected plan in the exact JSON shape requested (every file entry needs a "path"; every edit needs verbatim "find" and "replace" strings).`;
+          continue;
+        }
+        return { skippedEntry: { file: filePath, findings: fileFindings, reason: `plan-invalid: ${validation.reason}` } };
       }
 
       // Show plan
@@ -236,42 +115,37 @@ export async function agentFixCommand(targetPath = '.', options = {}) {
       // Each distinct plan needs approval, unless an explicit auto mode is enabled.
       if (decision === null) {
         const risk = (plan.risk || 'medium').toLowerCase();
-        if (options.yolo || options.ci) {
+        const policy = evaluateAutoAccept(options, risk, plan, filePath);
+        if (policy.accept) {
           decision = 'a';
-          console.log(chalk.gray(`      (${options.ci ? 'ci' : 'yolo'}: auto-accepting)`));
-        } else if (options.autoLow && risk === 'low') {
-          decision = 'a';
-          console.log(chalk.gray('      (auto-low: low-risk, auto-accepting)'));
+          console.log(chalk.gray(`      (${policy.label}: auto-accepting)`));
+        } else if (policy.skipInCi) {
+          console.log(chalk.yellow(`      (ci: skipping ${risk}-risk plan — use --yolo to auto-accept)`));
+          return { skippedEntry: { file: filePath, findings: fileFindings, reason: `ci-risk-too-high:${risk}` } };
         } else {
-          decision = await promptDecision(plan, root);
+          decision = await promptDecision(plan, root, filePath);
         }
       }
 
       if (decision === 'q' || decision === 'quit') {
         console.log(chalk.gray('      Stopping.'));
-        stopped = true;
-        finalPlan = null;
-        break;
+        return { stop: true };
       }
       if (!['a', 'accept', 'y', 'yes'].includes(decision)) {
-        skipped.push({ file: filePath, findings: fileFindings, reason: 'user-skipped' });
-        finalPlan = null;
-        break;
+        return { skippedEntry: { file: filePath, findings: fileFindings, reason: 'user-skipped' } };
       }
 
       // Revalidate after approval and roll back a partially applied plan on error.
       let applyErr = null;
       try {
-        snapshots = applyPlan(root, plan);
+        snapshots = applyPlan(root, plan, { targetFile: filePath });
       } catch (err) {
         applyErr = err.message;
       }
 
       if (applyErr) {
         console.log(chalk.red(`      Apply failed: ${applyErr}`));
-        skipped.push({ file: filePath, findings: fileFindings, reason: `apply-failed: ${applyErr}` });
-        finalPlan = null;
-        break;
+        return { skippedEntry: { file: filePath, findings: fileFindings, reason: `apply-failed: ${applyErr}` } };
       }
 
       // Verify — tiered ladder (build → tests → re-scan)
@@ -322,23 +196,22 @@ export async function agentFixCommand(targetPath = '.', options = {}) {
         detail: finalVerified?.evidence || 'verification failed',
         plan: finalPlan,
       });
-      skipped.push({ file: filePath, findings: fileFindings, reason: `verification-failed: ${finalVerified?.failedTier || 'unknown'}` });
-      continue;
+      return { skippedEntry: { file: filePath, findings: fileFindings, reason: `verification-failed: ${finalVerified?.failedTier || 'unknown'}` } };
     }
 
-    if (!finalPlan || !finalVerified) continue;
+    if (!finalPlan || !finalVerified) return {};
 
     // Per-fix commit (if branch isolation in use)
     const written = finalPlan.files.map(fc => path.resolve(root, fc.path));
     let commitHash = null;
     if (branchCreated) {
       try {
-        execFileSync('git', ['add', '--', ...written], { cwd: root, stdio: 'pipe' });
+        execFileSafe('git', ['add', '--', ...written], { cwd: root, stdio: 'pipe' });
         const titles = fileFindings.slice(0, 3).map(f => f.title).join(', ');
         const more   = fileFindings.length > 3 ? ` (+${fileFindings.length - 3} more)` : '';
         const msg    = `fix(security): ${filePath} — ${titles}${more}`;
-        execFileSync('git', ['commit', '-m', msg], { cwd: root, stdio: 'pipe' });
-        commitHash = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf-8' }).trim();
+        execFileSafe('git', ['commit', '-m', msg], { cwd: root, stdio: 'pipe' });
+        commitHash = execFileSafe('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf-8' }).trim();
       } catch {
         // commit failed — most likely nothing staged because edits were no-ops
       }
@@ -357,7 +230,165 @@ export async function agentFixCommand(targetPath = '.', options = {}) {
       commitHash,
     });
 
-    applied.push({ file: filePath, plan: finalPlan, verified: finalVerified });
+    return { appliedEntry: {
+      file: filePath,
+      plan: finalPlan,
+      verified: finalVerified,
+      findings: fileFindings,
+      residualCriticals: (finalVerified.survivors || []).filter(f => f.severity === 'critical').length,
+    } };
+}
+
+export async function agentFixCommand(targetPath = '.', options = {}) {
+  try { return await agentFixCommandInner(targetPath, options); }
+  finally { closePromptReader(); }
+}
+
+async function agentFixCommandInner(targetPath = '.', options = {}) {
+  const root = path.resolve(targetPath);
+
+  if (!fs.existsSync(root)) {
+    output.error(`Path does not exist: ${root}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  console.log();
+  output.header('Praxis — Security Agent');
+  console.log(chalk.gray('  I will scan, plan each fix, ask before changing anything,'));
+  console.log(chalk.gray('  and verify the fix worked. You stay in control.'));
+  console.log();
+
+  // ── Git safety check ─────────────────────────────────────────────────────
+  const initialBranch = getCurrentBranch(root);
+  if (!options.allowDirty) {
+    const state = checkGitState(root);
+    if (state === 'not-a-repo') {
+      console.log(chalk.yellow('  Note: this is not a git repository.'));
+      console.log(chalk.gray('  Changes cannot be reverted automatically.'));
+      if (options.ci) {
+        console.log(chalk.gray('  CI mode active: automatically continuing.'));
+      } else {
+        const ok = await confirm('  Continue anyway?');
+        if (!ok) { console.log(chalk.gray('  Aborted.\n')); return; }
+      }
+    } else if (state === 'dirty') {
+      output.error('Working tree has uncommitted changes.');
+      console.log(chalk.gray('  Commit or stash first, or pass --allow-dirty.'));
+      process.exitCode = 1;
+      return;
+    } else if (state === 'error') {
+      output.error('Could not verify the Git working-tree state; refusing to modify files.');
+      console.log(chalk.gray('  Fix Git access or pass --allow-dirty only if you accept the risk.'));
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  if (options.sandbox) {
+    if (!isDockerAvailable()) {
+      output.error('--sandbox requested, but Docker daemon is not available.');
+      console.log(chalk.gray('  Start Docker Desktop/daemon or omit --sandbox to verify on host.'));
+      process.exitCode = 1;
+      return;
+    }
+    console.log(chalk.gray('  Sandbox:  ' + chalk.green('active') + ' (verifying fixes in Docker container)'));
+  }
+
+  // ── Load LLM provider ────────────────────────────────────────────────────
+  const provider = autoDetectProvider(root, {
+    provider: options.provider,
+    model:    options.model,
+    baseUrl:  options.baseUrl,
+    think:    options.think || false,
+  });
+  if (!provider) {
+    output.error('No LLM provider available.');
+    console.log(chalk.gray('  Set one of: DEEPSEEK_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, MOONSHOT_API_KEY, XAI_API_KEY'));
+    process.exitCode = 1;
+    return;
+  }
+  console.log(chalk.gray(`  Provider: ${chalk.cyan(provider.name)}`));
+
+  // ── Run the scan ─────────────────────────────────────────────────────────
+  const scanSpinner = ora({ text: 'Scanning for issues...', color: 'cyan' }).start();
+  let scanResult;
+  try {
+    scanResult = await auditCommand(root, { _agenticInner: true, deep: false, deps: false, noAi: true });
+    if (!scanResult || scanResult.scanComplete !== true) throw new Error('Initial scan incomplete; refusing to generate fixes');
+  } catch (err) {
+    scanSpinner.fail('Scan failed');
+    output.error(err.message);
+    process.exitCode = 1;
+    return;
+  }
+  scanSpinner.stop();
+
+  // ── Filter findings ──────────────────────────────────────────────────────
+  const minSev  = options.severity || 'low';
+  const minRank = SEV_RANK[minSev] ?? 1;
+
+  const findings = (scanResult.findings ?? []).filter(f => {
+    if (!f.file) return false;
+    if ((SEV_RANK[f.severity] ?? 0) < minRank) return false;
+    const rel = f.file.replace(/\\/g, '/');
+    if (isProtectedFixPath(rel)) return false;
+    const abs = path.resolve(root, f.file);
+    return fs.existsSync(abs);
+  });
+
+  if (findings.length === 0) {
+    output.success('No fixable findings at the requested severity.');
+    console.log();
+    return;
+  }
+
+  // ── Optional branch isolation (deferred until actionable findings exist) ─
+  let branchCreated = null;
+  if (options.branch) {
+    if (!initialBranch) {
+      console.log(chalk.yellow('  --branch requires a git repository. Skipping branch creation.'));
+    } else {
+      const stamp      = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
+      const branchName = options.branch === true
+        ? `praxis/fixes-${stamp}`
+        : String(options.branch);
+      try {
+        execFileSafe('git', ['checkout', '-b', branchName], { cwd: root, stdio: 'pipe' });
+        branchCreated = branchName;
+        console.log(chalk.gray(`  Branch: ${chalk.cyan(branchName)}`));
+      } catch (err) {
+        output.error(`Could not create branch ${branchName}: ${err.message}`);
+        process.exitCode = 1;
+        return;
+      }
+    }
+  }
+
+  // ── Group by file ────────────────────────────────────────────────────────
+  const byFile = new Map();
+  for (const f of findings) {
+    const list = byFile.get(f.file) ?? [];
+    list.push(f);
+    byFile.set(f.file, list);
+  }
+
+  console.log(chalk.cyan(`  Found ${findings.length} fixable finding(s) across ${byFile.size} file(s)`));
+  console.log();
+
+  // ── Fix loop ─────────────────────────────────────────────────────────────
+  const applied = []; // { file, plan, verified }
+  const skipped = []; // { file, findings, reason }
+  let stopped   = false;
+  let i         = 0;
+
+  for (const [filePath, fileFindings] of byFile) {
+    i++;
+    if (stopped) break;
+    const outcome = await processFileFix({ provider, root, filePath, fileFindings, idx: `[${i}/${byFile.size}]`, options, branchCreated });
+    if (outcome.skippedEntry) skipped.push(outcome.skippedEntry);
+    if (outcome.appliedEntry) applied.push(outcome.appliedEntry);
+    if (outcome.stop) stopped = true;
   }
 
   // ── Final report ─────────────────────────────────────────────────────────
@@ -401,7 +432,52 @@ export async function agentFixCommand(targetPath = '.', options = {}) {
     console.log(chalk.gray('  to inspect what would change.'));
   }
 
+  if (options.ci) {
+    const residualCriticals = countResidualCriticals(applied, skipped);
+    if (residualCriticals > 0) {
+      console.log();
+      console.log(chalk.red.bold(`  ✘ CI gate failed: ${residualCriticals} critical finding(s) remain unfixed.`));
+      process.exitCode = 1;
+    }
+  }
+
   console.log();
+}
+
+export function evaluateAutoAccept(options = {}, risk = 'medium', plan = null, targetFile = '') {
+  const normalizedRisk = String(risk || 'medium').toLowerCase();
+  if (plan) {
+    const files = Array.isArray(plan.files) ? plan.files : [];
+    const norm = value => String(value || '').replace(/\\/g, '/').replace(/^\.\//, '');
+    if (files.length !== 1 || norm(files[0]?.path) !== norm(targetFile)) {
+      return { accept: false, skipInCi: Boolean(options.ci), label: 'plan requires per-file approval' };
+    }
+  }
+  if (options.yolo) return { accept: true, skipInCi: false, label: 'yolo' };
+  if (options.ci) {
+    return normalizedRisk === 'low'
+      ? { accept: true, skipInCi: false, label: 'ci: low-risk' }
+      : { accept: false, skipInCi: true, label: `ci: skip ${normalizedRisk}-risk` };
+  }
+  if (options.autoLow && normalizedRisk === 'low') {
+    return { accept: true, skipInCi: false, label: 'auto-low: low-risk' };
+  }
+  return { accept: false, skipInCi: false, label: null };
+}
+
+export function countResidualCriticals(applied = [], skipped = []) {
+  let remaining = 0;
+  for (const s of skipped) {
+    remaining += (s.findings || []).filter(f => f.severity === 'critical').length;
+  }
+  for (const a of applied) {
+    if (a.verified?.allResolved) continue;
+    // Post-fix re-scan survivors are authoritative when present; original
+    // findings are only a fallback for legacy entries without them.
+    if (typeof a.residualCriticals === 'number') remaining += a.residualCriticals;
+    else remaining += (a.findings || []).filter(f => f.severity === 'critical').length;
+  }
+  return remaining;
 }
 
 // =============================================================================
@@ -414,7 +490,7 @@ export async function agentFixCommand(targetPath = '.', options = {}) {
 //       'file-read-failed' | 'provider-error' | 'parse-error' |
 //       'llm-declined' | 'empty-response'
 // Caller decides what to do with the failure (log, persist, skip).
-async function generateBatchPlan(provider, root, filePath, fileFindings, retryEvidence = '') {
+export async function generateBatchPlan(provider, root, filePath, fileFindings, retryEvidence = '') {
   const abs = path.resolve(root, filePath);
   let content;
   try {
@@ -485,32 +561,106 @@ ${retryEvidence}
 Produce a corrected plan against the CURRENT file content below. Diagnose the root cause of the
 verification failure (build break, failing test, or finding still present) and fix it.` : ''}`;
 
-  let response;
+  // Structured first (DES-04 contract): native providers enforce the plan
+  // shape; the fallback completion is normalized below. Free-form-only
+  // planning let weak models return file entries without `path`, which
+  // validatePlan rejects outright (E2E defect, 2026-12-12).
+  const PLAN_SCHEMA = {
+    type: 'object',
+    required: ['files', 'summary'],
+    properties: {
+      summary: { type: 'string' },
+      risk: { type: 'string' },
+      files: {
+        type: 'array',
+        items: {
+          type: 'object',
+          required: ['path'],
+          properties: {
+            path: { type: 'string' },
+            create: { type: 'boolean' },
+            content: { type: 'string' },
+            append: { type: 'string' },
+            edits: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['find', 'replace'],
+                properties: {
+                  find: { type: 'string' },
+                  replace: { type: 'string' },
+                  reason: { type: 'string' },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  let plan;
+  let rawResponse = '';
   try {
-    response = await provider.complete(systemPrompt, userPrompt, {
-      maxTokens: 3000,
-      jsonMode:  true,
-    });
-  } catch (err) {
-    return { ok: false, reason: 'provider-error', error: err.message };
+    plan = await provider.completeStructured(systemPrompt, userPrompt, PLAN_SCHEMA, { maxTokens: 8192, toolName: 'fix_plan' });
+    if (plan) rawResponse = JSON.stringify(plan);
+  } catch { plan = null; }
+  if (!plan || !Array.isArray(plan.files)) {
+    let response;
+    try {
+      response = await provider.complete(systemPrompt, userPrompt, {
+        maxTokens: 8192,
+        jsonMode:  true,
+      });
+    } catch (err) {
+      return { ok: false, reason: 'provider-error', error: err.message };
+    }
+    if (!response || !response.trim()) {
+      return { ok: false, reason: 'empty-response', raw: response ?? '' };
+    }
+    rawResponse = response;
+    plan = parseJsonLoose(response);
+    if (!plan) {
+      return { ok: false, reason: 'parse-error', raw: response };
+    }
   }
-
-  if (!response || !response.trim()) {
-    return { ok: false, reason: 'empty-response', raw: response ?? '' };
-  }
-
-  const plan = parseJsonLoose(response);
-  if (!plan) {
-    return { ok: false, reason: 'parse-error', raw: response };
-  }
+  plan = normalizePlan(plan, filePath);
   if (!Array.isArray(plan.files) || plan.files.length === 0) {
     // The LLM returned valid JSON but explicitly declined to produce edits
     // (typically with summary like "requires manual review"). This is a
     // legitimate "I don't know" — not a bug.
-    return { ok: false, reason: 'llm-declined', raw: response, plan };
+    return { ok: false, reason: 'llm-declined', raw: rawResponse, plan };
   }
 
   return { ok: true, plan };
+}
+
+/**
+ * Coerce common planner-output aliases into the canonical FixPlan shape
+ * ({files:[{path, edits:[{find, replace}]}]}) before validation. Weak
+ * models emit `file`/`filename` for `path` and `oldText`/`search` for
+ * `find`; an edit-bearing entry with no path names the target file (the
+ * planner is always asked about one file). Entries that still lack a path
+ * after normalization are left for validatePlan to reject with a reason.
+ */
+export function normalizePlan(plan, filePath) {
+  if (!plan || !Array.isArray(plan.files)) return plan;
+  for (const f of plan.files) {
+    if (!f || typeof f !== 'object') continue;
+    if (typeof f.path !== 'string' || !f.path) {
+      const alias = f.file || f.filename || f.filepath || f.filePath;
+      if (typeof alias === 'string' && alias) f.path = alias;
+      else if (Array.isArray(f.edits) && f.edits.length > 0) f.path = filePath;
+    }
+    if (Array.isArray(f.edits)) {
+      for (const e of f.edits) {
+        if (e && typeof e.find !== 'string') {
+          const alt = e.oldText ?? e.search ?? e.text;
+          if (typeof alt === 'string') e.find = alt;
+        }
+      }
+    }
+  }
+  return plan;
 }
 
 function parseJsonLoose(response) {
@@ -655,7 +805,7 @@ function severityLabel(sev) {
 
 function isDockerAvailable() {
   try {
-    execFileSync('docker', ['info'], { stdio: 'ignore' });
+    execFileSafe('docker', ['info'], { stdio: 'ignore' });
     return true;
   } catch {
     return false;
@@ -688,28 +838,13 @@ function detectTestCommand(root) {
 function runProjectCommand(root, command, timeoutMs = 300000) {
   const [cmd0, ...args] = command;
   try {
-    let stdout;
-    if (process.platform === 'win32' && /^npm$/.test(cmd0)) {
-      // npm is a .cmd shim on Windows — spawnSync of .cmd files returns EINVAL
-      // without a shell. Commands are fixed internal strings (no user input).
-      const line = `npm.cmd ${args.map(a => `"${a}"`).join(' ')}`;
-      stdout = execFileSync(line, {
-        cwd: root,
-        shell: true,
-        encoding: 'utf-8',
-        timeout: timeoutMs,
-        maxBuffer: 10 * 1024 * 1024,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-    } else {
-      stdout = execFileSync(cmd0, args, {
-        cwd: root,
-        encoding: 'utf-8',
-        timeout: timeoutMs,
-        maxBuffer: 10 * 1024 * 1024,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-    }
+    const stdout = execFileSafe(cmd0, args, {
+      cwd: root,
+      encoding: 'utf-8',
+      timeout: timeoutMs,
+      maxBuffer: 10 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
     return { ok: true, exitCode: 0, output: String(stdout).slice(-800) };
   } catch (err) {
     const output = String((err.stdout || '') + '\n' + (err.stderr || '')).slice(-800);
@@ -720,13 +855,13 @@ function runProjectCommand(root, command, timeoutMs = 300000) {
 
 async function rescanForFile(root, filePath, options) {
   if (options.sandbox && isDockerAvailable()) {
-    const stdout = execFileSync('docker', [
+    const stdout = execFileSafe('docker', [
       'run', '--rm',
       '-v', `${root}:/workspace`,
       '-v', `${praxisDir}:/opt/praxis:ro`,
       '-w', '/workspace',
-      'node:18-alpine',
-      'node', '/opt/praxis/cli/bin/praxis.js', 'scan', '.', '--json'
+      'node:24-alpine',
+      'node', '/opt/praxis/cli/bin/praxis.js', 'scan', '.', '--json', '--no-deps', '--no-ai'
     ], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] });
 
     const jsonStart = stdout.search(/^\s*\{/m);
@@ -747,12 +882,13 @@ export async function verifyFile(root, filePath, originalFindings, options = {})
     if (['.js', '.ts', '.jsx', '.tsx', '.mjs', '.cjs', '.py'].includes(ext)) {
       try {
         const fileContent = fs.readFileSync(path.resolve(root, filePath), 'utf8');
-        const parsed = ASTParser.parse(fileContent, filePath);
-        const hasValidAST = parsed && parsed.ast && Array.isArray(parsed.ast.body);
+        // Strict Acorn validation for JS/TS (no tokenizer fallback): Tier 0
+        // must fail on broken syntax instead of passing a best-effort AST.
+        const hasValidAST = ASTParser.validateSyntax(fileContent, filePath);
         tiers.push({ tier: 'ast_syntax', ok: hasValidAST });
         if (!hasValidAST) {
           return {
-            allResolved: false, someResolved: false, resolvedCount: 0,
+            allResolved: false, someResolved: false, resolvedCount: 0, survivors: originalFindings,
             verification: 'failed', failedTier: 'ast_syntax',
             evidence: `AST syntax verification failed on fixed file: ${filePath}`,
             tiers,
@@ -760,7 +896,7 @@ export async function verifyFile(root, filePath, originalFindings, options = {})
         }
       } catch (err) {
         return {
-          allResolved: false, someResolved: false, resolvedCount: 0,
+          allResolved: false, someResolved: false, resolvedCount: 0, survivors: originalFindings,
           verification: 'failed', failedTier: 'ast_syntax',
           evidence: `AST syntax verification failed: ${err.message}`,
           tiers,
@@ -775,7 +911,7 @@ export async function verifyFile(root, filePath, originalFindings, options = {})
       tiers.push({ tier: 'build', command: build.command.join(' '), ok: r.ok, output: r.output });
       if (!r.ok) {
         return {
-          allResolved: false, someResolved: false, resolvedCount: 0,
+          allResolved: false, someResolved: false, resolvedCount: 0, survivors: originalFindings,
           verification: 'failed', failedTier: 'build',
           evidence: `Build failed (${build.label}): ${r.output}`.slice(0, 1200),
           tiers,
@@ -790,7 +926,7 @@ export async function verifyFile(root, filePath, originalFindings, options = {})
       tiers.push({ tier: 'test', command: test.command.join(' '), ok: r.ok, output: r.output });
       if (!r.ok) {
         return {
-          allResolved: false, someResolved: false, resolvedCount: 0,
+          allResolved: false, someResolved: false, resolvedCount: 0, survivors: originalFindings,
           verification: 'failed', failedTier: 'test',
           evidence: `Tests failed (${test.label}): ${r.output}`.slice(0, 1200),
           tiers,
@@ -815,7 +951,7 @@ export async function verifyFile(root, filePath, originalFindings, options = {})
         Math.abs((f.line ?? 0) - (orig.line ?? 0)) <= 2,
       );
       if (!stillThere) resolvedCount++;
-      else survivors.push(orig.rule);
+      else survivors.push(orig);
     }
 
     const allResolved = resolvedCount === originalFindings.length;
@@ -825,12 +961,13 @@ export async function verifyFile(root, filePath, originalFindings, options = {})
       resolvedCount,
       verification: allResolved ? 'passed' : (resolvedCount > 0 ? 'partial' : 'failed'),
       failedTier: allResolved ? null : 'rescan',
-      evidence: allResolved ? '' : `Re-scan still reports: ${survivors.join(', ')}`,
+      evidence: allResolved ? '' : `Re-scan still reports: ${survivors.map(s => s.rule).join(', ')}`,
+      survivors,
       tiers,
     };
   } catch (err) {
     return {
-      allResolved: false, someResolved: false, resolvedCount: 0,
+      allResolved: false, someResolved: false, resolvedCount: 0, survivors: originalFindings,
       verification: 'failed', failedTier: 'verify-error',
       evidence: err.message || 'verification crashed',
       tiers,
@@ -842,25 +979,19 @@ export async function verifyFile(root, filePath, originalFindings, options = {})
 // LOGGING
 // =============================================================================
 
-function logFix(root, entry) {
-  const dir  = path.join(root, FIX_LOG_DIR);
-  const file = path.join(dir, FIX_LOG_FILE);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.appendFileSync(file, JSON.stringify(entry) + '\n', 'utf8');
+export function logFix(root, entry) {
+  appendFixLedger(root, entry);
 }
 
 // Append a structured record for every plan that didn't produce an apply.
 // Useful for debugging regressions (the LLM said X, we rejected because Y).
 function logFailure(root, entry) {
-  const dir  = path.join(root, FIX_LOG_DIR);
-  const file = path.join(dir, 'failures.jsonl');
-  fs.mkdirSync(dir, { recursive: true });
   // Truncate raw response to keep the log readable
   const truncated = { ...entry };
   if (typeof truncated.raw === 'string' && truncated.raw.length > 4000) {
     truncated.raw = truncated.raw.slice(0, 4000) + '... [truncated]';
   }
-  fs.appendFileSync(file, JSON.stringify(truncated) + '\n', 'utf8');
+  appendFixLedger(root, truncated, 'failures.jsonl');
 }
 
 // Turn a structured plan failure into a user-facing one-liner.
@@ -893,7 +1024,7 @@ function describePlanFailure(failure) {
 
 async function openPullRequest(root, branch, applied) {
   const ghAvailable = (() => {
-    try { execFileSync('gh', ['--version'], { stdio: 'pipe' }); return true; }
+    try { execFileSafe('gh', ['--version'], { stdio: 'pipe' }); return true; }
     catch { return false; }
   })();
   if (!ghAvailable) {
@@ -904,7 +1035,7 @@ async function openPullRequest(root, branch, applied) {
   // Push branch
   console.log(chalk.gray('  Pushing branch...'));
   try {
-    execFileSync('git', ['push', '-u', 'origin', branch], { cwd: root, stdio: 'pipe' });
+    execFileSafe('git', ['push', '-u', 'origin', branch], { cwd: root, stdio: 'pipe' });
   } catch (err) {
     console.log(chalk.red(`  Push failed: ${err.message}`));
     return;
@@ -934,9 +1065,9 @@ async function openPullRequest(root, branch, applied) {
   const title = `Security fixes: ${applied.length} file(s)`;
 
   console.log(chalk.gray('  Opening PR...'));
-  let prUrl = null;
+  let prUrl;
   try {
-    prUrl = execFileSync('gh', ['pr', 'create', '--title', title, '--body', body], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
+    prUrl = execFileSafe('gh', ['pr', 'create', '--title', title, '--body', body], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
     console.log(chalk.green(`  PR opened: ${prUrl}`));
   } catch (err) {
     console.log(chalk.red(`  PR creation failed: ${err.message}`));
@@ -958,7 +1089,7 @@ async function openPullRequest(root, branch, applied) {
       `Review the fix PR and merge if it looks good.`,
     ].join('\n');
     try {
-      execFileSync('gh', ['pr', 'comment', String(originPr), '--body', note], { cwd: root, stdio: 'pipe' });
+      execFileSafe('gh', ['pr', 'comment', String(originPr), '--body', note], { cwd: root, stdio: 'pipe' });
       console.log(chalk.green(`  Commented on origin PR #${originPr}`));
     } catch (err) {
       console.log(chalk.yellow(`  Could not comment on origin PR #${originPr}: ${err.message}`));
@@ -997,12 +1128,13 @@ function detectOriginPrNumber() {
 
 function checkGitState(root) {
   try {
-    execFileSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: root, stdio: 'pipe' });
-  } catch {
-    return 'not-a-repo';
+    execFileSafe('git', ['rev-parse', '--is-inside-work-tree'], { cwd: root, stdio: 'pipe' });
+  } catch (err) {
+    const detail = `${err.stderr || ''} ${err.message || ''}`;
+    return /not a git repository/i.test(detail) ? 'not-a-repo' : 'error';
   }
   try {
-    const out = execFileSync('git', ['status', '--porcelain'], { cwd: root, stdio: 'pipe' }).toString();
+    const out = execFileSafe('git', ['status', '--porcelain'], { cwd: root, stdio: 'pipe' }).toString();
     const meaningful = out.split('\n').filter(line => {
       const path = line.slice(3).trim();
       if (!path) return false;
@@ -1012,13 +1144,13 @@ function checkGitState(root) {
     });
     return meaningful.length === 0 ? 'clean' : 'dirty';
   } catch {
-    return 'clean';
+    return 'error';
   }
 }
 
 function getCurrentBranch(root) {
   try {
-    return execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: root, stdio: 'pipe' }).toString().trim();
+    return execFileSafe('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: root, stdio: 'pipe' }).toString().trim();
   } catch {
     return null;
   }
@@ -1028,11 +1160,44 @@ function getCurrentBranch(root) {
 // PROMPTS
 // =============================================================================
 
+// Command-scoped shared line reader: recreating a readline interface per
+// question drops piped/scripted answers that arrive while no interface is
+// attached (final-QA: interactive approval silently no-ops on piped input).
+// One interface + FIFO queue preserves order; closePromptReader() runs when
+// the command finishes so TTY sessions still exit cleanly.
+let sharedRl = null;
+const promptLineQueue = [];
+const promptLineWaiters = [];
+let promptInputClosed = false;
+
+function ensurePromptReader() {
+  if (!sharedRl) {
+    promptInputClosed = false;
+    sharedRl = createInterface({ input: process.stdin, output: process.stdout });
+    sharedRl.on('line', (line) => {
+      if (promptLineWaiters.length > 0) promptLineWaiters.shift()(line);
+      else promptLineQueue.push(line);
+    });
+    sharedRl.on('close', () => {
+      promptInputClosed = true;
+      while (promptLineWaiters.length > 0) promptLineWaiters.shift()('');
+    });
+  }
+  return sharedRl;
+}
+
+export function closePromptReader() {
+  if (sharedRl) { sharedRl.close(); sharedRl = null; }
+  promptLineQueue.length = 0;
+  promptInputClosed = false;
+}
+
 function prompt(question) {
-  return new Promise(resolve => {
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
-    rl.question(question, answer => { rl.close(); resolve(answer); });
-  });
+  ensurePromptReader();
+  process.stdout.write(question);
+  if (promptLineQueue.length > 0) return Promise.resolve(promptLineQueue.shift());
+  if (promptInputClosed) return Promise.resolve('');
+  return new Promise((resolve) => promptLineWaiters.push(resolve));
 }
 
 async function confirm(question) {
@@ -1042,7 +1207,7 @@ async function confirm(question) {
 
 // Plan decision prompt with [e]dit support: opens the plan in $EDITOR for the
 // user to tweak, then re-validates. Loops until accept/skip/quit.
-async function promptDecision(plan, root) {
+async function promptDecision(plan, root, filePath) {
   while (true) {
     const raw = (await prompt(chalk.cyan('      [a]ccept  [s]kip  [e]dit  [q]uit > '))).trim().toLowerCase();
     if (['a', 'accept', 'y', 'yes'].includes(raw)) return 'a';
@@ -1053,7 +1218,7 @@ async function promptDecision(plan, root) {
       if (!edited) {
         console.log(chalk.yellow('      Edit cancelled — keeping original plan.'));
       } else {
-        const validation = validatePlan(root, edited);
+        const validation = validatePlan(root, edited, { targetFile: filePath });
         if (!validation.ok) {
           console.log(chalk.red(`      Edited plan invalid: ${validation.reason}`));
           console.log(chalk.gray('      Returning to prompt — try editing again, or skip.'));
@@ -1073,7 +1238,7 @@ async function promptDecision(plan, root) {
 }
 
 async function editPlanInEditor(plan, root) {
-  const editor = process.env.EDITOR || process.env.VISUAL || 'vi';
+  const editor = process.env.EDITOR || process.env.VISUAL || (process.platform === 'win32' ? 'notepad' : 'vi');
   const tmpFile = path.join(root, '.praxis', `plan-edit-${Date.now()}.json`);
   fs.mkdirSync(path.dirname(tmpFile), { recursive: true });
   // Strip _resolvedFind annotations before showing — they're internal
@@ -1081,7 +1246,11 @@ async function editPlanInEditor(plan, root) {
   fs.writeFileSync(tmpFile, JSON.stringify(exportable, null, 2), 'utf8');
 
   try {
-    execFileSync(editor, [tmpFile], { stdio: 'inherit' });
+    // Tokenize honoring double quotes so $EDITOR='"C:\Program Files\...\code.cmd" --wait' works.
+    const parts = editor.trim().match(/"[^"]+"|\S+/g) || [];
+    const [rawCmd, ...editorArgs] = parts;
+    const editorCmd = rawCmd.replace(/^"|"$/g, '');
+    execFileSafe(editorCmd, [...editorArgs.map(a => a.replace(/^"|"$/g, '')), tmpFile], { stdio: 'inherit' });
     const updated = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
     fs.unlinkSync(tmpFile);
     return updated;
@@ -1091,3 +1260,5 @@ async function editPlanInEditor(plan, root) {
     return null;
   }
 }
+
+export const _internals = { checkGitState };

@@ -21,9 +21,17 @@ and attribution as required.
 
 - **File:** `cli/data/documented-secret-examples.json`
 - **Source:** [AWS S3 authentication examples](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/RESTAuthentication.html)
-- Contains one exact identifier AWS labels non-working, with our own annotations.
+- Contains two exact identifiers AWS labels non-working (the example access key and its paired example secret key), with our own annotations.
   No documentation prose is reproduced. This is factual example provenance, not
   permission to suppress arbitrary credentials, test files, or repository history.
+
+## Runtime dependencies (not vendored data)
+
+Praxis depends on two MIT-licensed parser packages, shipped via npm with
+their own `LICENSE` files in `node_modules` (obligations satisfied there):
+
+- **acorn** — JavaScript parser (ESTree), since 1.5.0 (`CORE-19` Phase 1)
+- **@sveltejs/acorn-typescript** — maintained Acorn plugin for TypeScript/TSX syntax (MIT)
 
 ## Standards referenced (not vendored)
 

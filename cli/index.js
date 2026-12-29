@@ -35,7 +35,8 @@ export { updateIntelCommand } from './commands/update-intel.js';
 export { scanStandardCommand } from './commands/scan-standard.js';
 
 // ── Patterns ──────────────────────────────────────────────────────────────────
-export { SECRET_PATTERNS, SECURITY_PATTERNS, SKIP_DIRS, SKIP_EXTENSIONS, SKIP_FILENAMES } from './utils/patterns.js';
+export { SECRET_PATTERNS, SKIP_DIRS, SKIP_EXTENSIONS, SKIP_FILENAMES, MAX_FILE_SIZE, MAX_SCAN_FILES } from './utils/patterns.js';
+export { getLightweightCodePatterns } from './utils/lightweight-patterns.js';
 
 // ── Agent Framework ───────────────────────────────────────────────────────────
 export { BaseAgent, createFinding } from './agents/base-agent.js';
@@ -49,7 +50,7 @@ export { AuthBypassAgent } from './agents/auth-bypass-agent.js';
 export { SSRFProber } from './agents/ssrf-prober.js';
 export { SupplyChainAudit } from './agents/supply-chain-agent.js';
 export { ConfigAuditor } from './agents/config-auditor.js';
-export { LLMRedTeam } from './agents/llm-redteam.js';
+export { LLMIntegrationScanner } from './agents/llm-redteam.js';
 export { MobileScanner } from './agents/mobile-scanner.js';
 export { GitHistoryScanner } from './agents/git-history-scanner.js';
 export { CICDScanner } from './agents/cicd-scanner.js';
@@ -61,6 +62,18 @@ export { AgentConfigScanner } from './agents/agent-config-scanner.js';
 export { ABOMGenerator } from './agents/abom-generator.js';
 export { ModelFileScanner } from './agents/model-file-scanner.js';
 export { PromptInjectionProber } from './agents/prompt-injection-prober.js';
+export { MCPSecurityAgent } from './agents/mcp-security-agent.js';
+export { AgenticSecurityAgent } from './agents/agentic-security-agent.js';
+export { RAGSecurityAgent } from './agents/rag-security-agent.js';
+export { PIIComplianceAgent } from './agents/pii-compliance-agent.js';
+export { MemoryPoisoningAgent } from './agents/memory-poisoning-agent.js';
+export { ManagedAgentScanner } from './agents/managed-agent-scanner.js';
+export { AgenticSupplyChainAgent } from './agents/agentic-supply-chain-agent.js';
+export { AgentTelemetryAgent } from './agents/agent-telemetry-agent.js';
+export { EndpointAgentAbuseAgent } from './agents/endpoint-agent-abuse-agent.js';
+export { AiInfraInventoryAgent } from './agents/ai-infra-inventory-agent.js';
+export { VerifierAgent } from './agents/verifier-agent.js';
+export { DeepAnalyzer } from './agents/deep-analyzer.js';
 
 // ── Supporting Modules ────────────────────────────────────────────────────────
 export { ScoringEngine, GRADES, CATEGORIES } from './agents/scoring-engine.js';

@@ -10,9 +10,34 @@
  *   const results = await verifier.verify(findings);
  */
 
+import fs from 'fs';
+import { createHash, createHmac } from 'crypto';
+import { resolveProjectFile } from '../core/fs.js';
+
 // =============================================================================
 // PROVIDER PROBES
 // =============================================================================
+
+/**
+ * SigV4-sign a GET request (used for AWS STS). Pure crypto, no SDK.
+ */
+function sigv4Headers(accessKeyId, secretKey, { region = 'us-east-1', service = 'sts', host = 'sts.amazonaws.com' } = {}) {
+  const now = new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const signedPayload = createHash('sha256').update('', 'utf8').digest('hex');
+  const canonicalHeaders = `host:${host}\nx-amz-date:${amzDate}\n`;
+  const canonicalRequest = `GET\n/\nAction=GetCallerIdentity&Version=2011-06-15\n${canonicalHeaders}\nhost;x-amz-date\n${signedPayload}`;
+  const scope = `${dateStamp}/${region}/${service}/aws4_request`;
+  const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${createHash('sha256').update(canonicalRequest).digest('hex')}`;
+  const hmac = (key, data) => createHmac('sha256', key).update(data).digest();
+  const kSigning = hmac(hmac(hmac(hmac('AWS4' + secretKey, dateStamp), region), service), 'aws4_request');
+  const signature = createHmac('sha256', kSigning).update(stringToSign).digest('hex');
+  return {
+    'x-amz-date': amzDate,
+    Authorization: `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${scope}, SignedHeaders=host;x-amz-date, Signature=${signature}`,
+  };
+}
 
 /**
  * Each probe defines how to test if a specific type of key is active.
@@ -77,12 +102,19 @@ const PROBES = {
   },
   STRIPE_SECRET_KEY: { label: 'Stripe', test: (t) => PROBES.STRIPE_LIVE_KEY.test(t) },
 
-  // AWS
+  // AWS — verifiable only as a pair (access key + secret). With the secret
+  // co-located (same file/finding group), probe STS GetCallerIdentity with a
+  // SigV4-signed read-only request. Without it: explicitly unverifiable.
   AWS_ACCESS_KEY: {
     label: 'AWS',
-    test: async (token) => {
-      // AWS keys need both access key and secret — we can only flag that the format is valid
-      return { active: null, info: 'Cannot verify AWS keys without secret key pair' };
+    test: async (token, pair) => {
+      if (!pair?.awsSecret) {
+        return { active: null, unverifiable: true, info: 'AWS access key found without its secret key — cannot verify (pair required)' };
+      }
+      const res = await safeFetch('https://sts.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15', {
+        headers: sigv4Headers(token, pair.awsSecret),
+      });
+      return { active: res.status === 200 };
     },
   },
 
@@ -102,7 +134,7 @@ const PROBES = {
     label: 'Slack Webhook',
     test: async () => {
       // Don't probe webhooks — they'd send a message
-      return { active: null, info: 'Webhook verification skipped (would send message)' };
+      return { active: null, unverifiable: true, info: 'Webhook verification skipped (would send message)' };
     },
   },
 
@@ -117,11 +149,19 @@ const PROBES = {
     },
   },
 
-  // Twilio
+  // Twilio — verifiable only as SID+token pair (basic auth against the
+  // read-only Accounts list). Lone auth token: explicitly unverifiable.
   TWILIO_AUTH_TOKEN: {
     label: 'Twilio',
-    test: async () => {
-      return { active: null, info: 'Twilio requires Account SID + Auth Token pair' };
+    test: async (token, pair) => {
+      if (!pair?.twilioSid) {
+        return { active: null, unverifiable: true, info: 'Twilio auth token found without its Account SID — cannot verify (pair required)' };
+      }
+      const basic = Buffer.from(`${pair.twilioSid}:${token}`).toString('base64');
+      const res = await safeFetch('https://api.twilio.com/2010-04-01/Accounts.json', {
+        headers: { Authorization: `Basic ${basic}` },
+      });
+      return { active: res.status === 200 };
     },
   },
 
@@ -170,7 +210,7 @@ export class SecretsVerifier {
    * @param {object[]} findings — Secret findings with rule and matched fields
    * @returns {Promise<object[]>} — Findings with verifyResult attached
    */
-  async verify(findings) {
+  async verify(findings, rootPath = null) {
     const secretFindings = findings.filter(
       f => f.category === 'secrets' || f.category === 'secret'
     );
@@ -178,34 +218,68 @@ export class SecretsVerifier {
     const results = [];
 
     for (const finding of secretFindings) {
-      const probe = this._findProbe(finding.rule);
+      const probe = this._findProbe(finding.rule || '');
       if (!probe) {
-        results.push({ finding, result: { active: null, info: 'No probe available' } });
+        const result = { active: null, status: 'unsupported', info: 'No probe available' };
+        finding.verifyResult = result;
+        results.push({ finding, result });
         continue;
       }
 
       // Extract the actual secret value from the match
       const secret = this._extractSecret(finding.matched);
       if (!secret) {
-        results.push({ finding, result: { active: null, info: 'Could not extract key value' } });
+        const result = { active: null, status: 'unknown', info: 'Could not extract key value' };
+        finding.verifyResult = result;
+        results.push({ finding, result });
         continue;
       }
 
       try {
-        const result = await probe.test(secret);
+        const pair = this._buildPairContext(finding, secret, secretFindings, rootPath);
+        const result = await probe.test(secret, pair);
         finding.verifyResult = {
           active: result.active,
+          status: result.status || (result.unverifiable ? 'unverifiable' : result.active === true ? 'active' : result.active === false ? 'inactive' : 'unknown'),
           provider: probe.label,
           info: result.info || (result.active ? 'Key is ACTIVE — rotate immediately' : 'Key is inactive or revoked'),
         };
         results.push({ finding, result: finding.verifyResult });
       } catch {
-        finding.verifyResult = { active: null, provider: probe.label, info: 'Verification failed' };
+        finding.verifyResult = { active: null, status: 'error', provider: probe.label, info: 'Verification failed' };
         results.push({ finding, result: finding.verifyResult });
       }
     }
 
     return results;
+  }
+
+  /**
+   * Build pair context for providers that need two co-located values
+   * (AWS secret key for an access key; Twilio SID for an auth token).
+   * Sources, in order: the finding's own match + code context, other secret
+   * findings in the same file, and (when rootPath is given) the source lines
+   * around the finding — the usual place the pair half lives.
+   */
+  _buildPairContext(finding, secretValue, secretFindings, rootPath) {
+    const texts = [finding.matched || '', ...(finding.codeContext || []).map(c => c.text || '')];
+    for (const f of secretFindings) {
+      if (f.file === finding.file) texts.push(f.matched || '');
+    }
+    if (rootPath && finding.file && finding.line) {
+      try {
+        const abs = resolveProjectFile(rootPath, finding.file);
+        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          const lines = fs.readFileSync(abs, 'utf-8').split('\n');
+          texts.push(lines.slice(Math.max(0, finding.line - 6), finding.line + 15).join('\n'));
+        }
+      } catch { /* pair search is best-effort */ }
+    }
+    const joined = texts.join('\n');
+    const awsCandidates = joined.match(/(?<![A-Za-z0-9/+=])[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])/g) || [];
+    const awsSecret = awsCandidates.find(c => c !== secretValue) || null;
+    const sidMatch = joined.match(/\bAC[0-9a-f]{32}\b/);
+    return { awsSecret, twilioSid: sidMatch ? sidMatch[0] : null };
   }
 
   /**
@@ -238,7 +312,7 @@ export class SecretsVerifier {
     if (assigned) return assigned[1];
 
     // If the match itself looks like a token, use it
-    if (/^[a-zA-Z0-9_\-]{20,}$/.test(matched)) return matched;
+    if (/^[a-zA-Z0-9_-]{20,}$/.test(matched)) return matched;
 
     return null;
   }

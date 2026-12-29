@@ -13,74 +13,13 @@
 
 import chalk from 'chalk';
 import readline from 'readline';
-import * as output from '../utils/output.js';
+import { COMMAND_CHECKLIST } from '../utils/checklist-data.js';
 
 // =============================================================================
-// CHECKLIST ITEMS
+// CHECKLIST ITEMS (canonical source: cli/utils/checklist-data.js, DES-09)
 // =============================================================================
 
-const CHECKLIST_ITEMS = [
-  {
-    title: 'No exposed .git folder',
-    check: 'curl -I https://yoursite.com/.git/config (should return 404)',
-    risk: 'Attackers can download your entire codebase including commit history with secrets.',
-    fix: 'Configure web server to block .git access. Vercel/Netlify do this by default.'
-  },
-  {
-    title: 'Debug mode disabled',
-    check: 'Verify NODE_ENV=production, DEBUG=false in your deployment.',
-    risk: 'Debug mode exposes stack traces, environment variables, and internal paths.',
-    fix: 'Set production environment variables in your hosting platform.'
-  },
-  {
-    title: 'Database RLS/Security rules enabled',
-    check: 'Supabase: Check Policies tab. Firebase: Check Rules tab.',
-    risk: 'Without row-level security, any user can read/write any data.',
-    fix: 'Define explicit RLS policies for each table. Never use "allow all" rules.'
-  },
-  {
-    title: 'No hardcoded API keys in frontend',
-    check: 'Run: npx praxis-sec scan ./src',
-    risk: 'Anyone viewing source code can steal your API keys.',
-    fix: 'Move secrets to server-side environment variables. Use API routes to proxy.'
-  },
-  {
-    title: 'HTTPS enforced',
-    check: 'Visit http://yoursite.com - should redirect to https://',
-    risk: 'HTTP traffic can be intercepted and modified (MITM attacks).',
-    fix: 'Enable "Force HTTPS" in your hosting platform settings.'
-  },
-  {
-    title: 'Security headers configured',
-    check: 'Visit securityheaders.com and enter your URL.',
-    risk: 'Missing headers enable clickjacking, XSS, and data sniffing.',
-    fix: 'Use praxis init --headers to add security headers config.'
-  },
-  {
-    title: 'Rate limiting on auth endpoints',
-    check: 'Try hitting /login 100 times quickly. Should block you.',
-    risk: 'Without rate limiting, attackers can brute-force passwords.',
-    fix: 'Add rate limiting middleware or use auth providers with built-in protection.'
-  },
-  {
-    title: 'No sensitive data in URLs',
-    check: 'Search codebase for: ?token=, ?api_key=, ?password=',
-    risk: 'URLs are logged everywhere. Tokens in URLs get leaked.',
-    fix: 'Send sensitive data in headers or POST body, never in URLs.'
-  },
-  {
-    title: 'Error messages don\'t leak info',
-    check: 'Trigger errors intentionally. Check for stack traces in response.',
-    risk: 'Detailed errors help attackers understand your system.',
-    fix: 'Show generic errors to users. Log details server-side only.'
-  },
-  {
-    title: 'Admin routes protected',
-    check: 'Try accessing /admin, /api/admin, /dashboard without auth.',
-    risk: 'Exposed admin panels are the #1 target for attackers.',
-    fix: 'Add auth middleware. Consider IP whitelisting for admin routes.'
-  }
-];
+const CHECKLIST_ITEMS = COMMAND_CHECKLIST;
 
 // =============================================================================
 // MAIN CHECKLIST FUNCTION
@@ -92,7 +31,7 @@ export async function checklistCommand(options = {}) {
   console.log(chalk.cyan.bold('  Launch Day Security Checklist'));
   console.log(chalk.cyan.bold('='.repeat(60)));
   console.log();
-  console.log(chalk.gray('Complete these 10 checks before going live.'));
+  console.log(chalk.gray(`Complete these ${CHECKLIST_ITEMS.length} checks before going live.`));
   console.log(chalk.gray('Each one takes under 1 minute to verify.'));
   console.log();
 
@@ -138,6 +77,27 @@ async function runInteractiveChecklist() {
     output: process.stdout
   });
 
+  // Buffer piped lines ahead of the questions: rl.question() drops any line
+  // that arrives before its question is registered, so scripted/piped input
+  // silently ended the checklist at item 2 with exit 0 (final-QA defect).
+  // A queue preserves arrival order; EOF resolves as 'q' (pause) not a hang.
+  const lineQueue = [];
+  const lineWaiters = [];
+  let inputClosed = false;
+  rl.on('line', (line) => {
+    if (lineWaiters.length > 0) lineWaiters.shift()(line);
+    else lineQueue.push(line);
+  });
+  rl.on('close', () => {
+    inputClosed = true;
+    while (lineWaiters.length > 0) lineWaiters.shift()('q');
+  });
+  const nextAnswer = () => {
+    if (lineQueue.length > 0) return Promise.resolve(lineQueue.shift());
+    if (inputClosed) return Promise.resolve('q');
+    return new Promise((resolve) => lineWaiters.push(resolve));
+  };
+
   const results = [];
 
   console.log(chalk.gray('For each item, press:'));
@@ -156,7 +116,9 @@ async function runInteractiveChecklist() {
     console.log(chalk.gray(`How to check: ${item.check}`));
     console.log();
 
-    const answer = await askQuestion(rl, chalk.white('Status? [y/s/n/q]: '));
+    process.stdout.write(chalk.white('Status? [y/s/n/q]: '));
+    const answer = await nextAnswer();
+    if (!process.stdin.isTTY) console.log(answer);
 
     if (answer.toLowerCase() === 'q') {
       console.log(chalk.yellow('\nChecklist paused. Run again to continue.'));
@@ -183,14 +145,6 @@ async function runInteractiveChecklist() {
 
   // Print summary
   printSummary(results);
-}
-
-function askQuestion(rl, question) {
-  return new Promise((resolve) => {
-    rl.question(question, (answer) => {
-      resolve(answer);
-    });
-  });
 }
 
 function printSummary(results) {

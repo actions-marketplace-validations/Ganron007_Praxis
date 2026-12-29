@@ -34,9 +34,12 @@
  *   const enrichedFindings = await analyzer.analyze(findings, context);
  */
 
-import fs from 'fs';
+import { logSwallowed } from '../core/errors.js';
 import path from 'path';
-import { createProvider, autoDetectProvider } from '../providers/llm-provider.js';
+import { displayPath } from '../core/paths.js';
+import { resolveScanDirs } from '../core/results-dir.js';
+import { autoDetectProvider } from '../providers/llm-provider.js';
+import { readFileCapped } from './base-agent.js';
 import { ASTParser, ScopeTree, TaintTracker, GuardrailDetector } from '../core/ast/index.js';
 
 // Lazy-import ScanPlaybook to avoid circular dep; only used when rootPath is known
@@ -189,6 +192,7 @@ const SINGLE_TIER_SYSTEM = `You are a security code auditor performing taint ana
 2. **Sanitized**: Is there sanitization, validation, or encoding between the source and sink that neutralizes the risk?
 3. **Exploitability**: Rate as "confirmed", "likely", "unlikely", or "false_positive".
 4. **Reasoning**: One sentence explaining your verdict.
+5. **Fix**: For "confirmed" and "likely" findings, provide "fix": "<specific actionable code fix or null>" — a concrete code change (or precise config/library change) that remediates this finding. For "unlikely" and "false_positive" findings, set "fix": null.
 
 Respond with a JSON array ONLY. No markdown, no explanation outside JSON.
 
@@ -197,7 +201,8 @@ Respond with a JSON array ONLY. No markdown, no explanation outside JSON.
   "tainted": true|false,
   "sanitized": true|false,
   "exploitability": "confirmed"|"likely"|"unlikely"|"false_positive",
-  "reasoning": "<one sentence>"
+  "reasoning": "<one sentence>",
+  "fix": "<specific actionable code fix or null>"
 }]
 
 Rules:
@@ -205,7 +210,8 @@ Rules:
 - If there is a validation library (zod, joi, yup, ajv) or sanitization function between input and sink, mark sanitized=true.
 - If the code is in a test file, example, or documentation, mark as false_positive.
 - If you cannot determine taint flow from the provided context, mark exploitability as "unlikely" rather than guessing.
-- Be conservative: only mark "confirmed" when there is a clear, unsanitized path from user input to dangerous sink.`;
+- Be conservative: only mark "confirmed" when there is a clear, unsanitized path from user input to dangerous sink.
+- Only confirmed/likely findings carry a "fix"; keep it specific (exact API/config), not generic advice.`;
 
 // =============================================================================
 // DEEP ANALYZER
@@ -227,6 +233,12 @@ export class DeepAnalyzer {
     this._tier2Count = 0;
     this._tier3Count = 0;
     this._skippedCount = 0;
+    this._cachedCount = 0;
+    // Optional CacheManager (duck-typed: getLLMCacheKey/loadLLMClassifications/
+    // saveLLMClassifications). Wired by callers that already own a cache
+    // (audit.js classification cache) so repeat deep runs cost 0 LLM calls
+    // for unchanged findings.
+    this._cache = options.cache || null;
 
     // Large-context mode for local models (Gemma 4, etc.)
     const ctxWindow = this.provider?.contextWindow ?? 0;
@@ -244,22 +256,18 @@ export class DeepAnalyzer {
    * Returns null if no provider is available.
    */
   static create(rootPath, options = {}) {
-    if (options.local) {
-      const provider = createProvider('gemma4', null, {
-        model:   options.model,
-        baseUrl: options.ollamaUrl,
-      });
-      return new DeepAnalyzer({ provider, ...options });
-    }
-
+    // Zero hardwired providers: explicit --provider wins (incl. gemma4);
+    // --local delegates to auto-detection (Ollama with the requested
+    // model/baseUrl, never a forced gemma4); otherwise env/.env detection.
     const provider = autoDetectProvider(rootPath, {
       provider: options.provider,
-      baseUrl:  options.baseUrl,
+      local:    options.local,
+      baseUrl:  options.baseUrl || options.ollamaUrl,
       model:    options.model,
     });
     if (!provider) return null;
 
-    return new DeepAnalyzer({ provider, ...options });
+    return new DeepAnalyzer({ ...options, provider });
   }
 
   /**
@@ -272,33 +280,79 @@ export class DeepAnalyzer {
    */
   async analyze(findings, context = {}) {
     if (!this.provider) return findings;
+    this._rootPath = context.rootPath || null;
 
     // Load playbook context once — injected into all LLM calls for this run
     if (context.rootPath) {
       try {
         const PlaybookClass = await getScanPlaybook();
-        const playbook = new PlaybookClass(context.rootPath);
+        // Playbooks live under the externalized scan stateDir (audit writes
+        // there via resolveScanDirs); resolving the same dir here keeps the
+        // injected context non-empty (E2E defect, 2026-12-12).
+        let stateDir;
+        try { stateDir = resolveScanDirs(context.rootPath).stateDir; } catch { stateDir = undefined; }
+        const playbook = new PlaybookClass(context.rootPath, { stateDir });
         this._playbookContext = playbook.getPromptContext();
       } catch { this._playbookContext = ''; }
     }
 
-    // Only analyze critical/high findings
-    const candidates = findings.filter(
-      f => f.severity === 'critical' || f.severity === 'high'
-    );
+    if (this.budgetCents <= 0) return findings;
+
+    // Only analyze critical/high findings; prioritize critical before slicing
+    const sevOrder = { critical: 0, high: 1 };
+    const candidates = findings
+      .filter(f => f.severity === 'critical' || f.severity === 'high')
+      .sort((a, b) => (sevOrder[a.severity] ?? 2) - (sevOrder[b.severity] ?? 2));
     if (candidates.length === 0) return findings;
 
     // Cap at MAX_FINDINGS with budget scaling
-    const toAnalyze = candidates.slice(0, MAX_FINDINGS);
-    const estimatedCost = this._estimateCost(toAnalyze.length);
-    if (estimatedCost > this.budgetCents) {
-      const affordable = Math.floor(this.budgetCents / (estimatedCost / toAnalyze.length));
-      toAnalyze.length = Math.max(1, affordable);
+    let toAnalyze = candidates.slice(0, MAX_FINDINGS);
+
+    // Cache partition: findings with a stored deep analysis (same finding
+    // hash + model scope) skip LLM calls entirely and consume no budget.
+    const cachedResults = new Map();
+    if (this._cache) {
+      try {
+        const store = this._cache.loadLLMClassifications();
+        const uncached = [];
+        for (const f of toAnalyze) {
+          const hit = store[this._deepCacheKey(f)];
+          if (hit?.analysis) cachedResults.set(this._findingId(f), hit.analysis);
+          else uncached.push(f);
+        }
+        toAnalyze = uncached;
+      } catch (err) { logSwallowed(err, 'deep-analyzer:cache'); /* cache is best-effort */ }
+    }
+    this._cachedCount = cachedResults.size;
+
+    if (toAnalyze.length > 0) {
+      const estimatedCost = this._estimateCost(toAnalyze.length);
+      if (estimatedCost > this.budgetCents) {
+        const affordable = Math.floor(this.budgetCents / (estimatedCost / toAnalyze.length));
+        if (affordable < 1 && cachedResults.size === 0) return findings;
+        toAnalyze.length = Math.max(0, affordable);
+      }
     }
 
-    const results = this._supportsTools
-      ? await this._analyzeTiered(toAnalyze, context)
-      : await this._analyzeSingleTier(toAnalyze, context);
+    const freshResults = toAnalyze.length > 0
+      ? (this._supportsTools
+        ? await this._analyzeTiered(toAnalyze, context)
+        : await this._analyzeSingleTier(toAnalyze, context))
+      : new Map();
+    const results = new Map([...cachedResults, ...freshResults]);
+
+    if (this._cache && freshResults.size > 0) {
+      try {
+        const entries = {};
+        for (const f of toAnalyze) {
+          const analysis = freshResults.get(this._findingId(f));
+          if (analysis) {
+            entries[this._deepCacheKey(f)] = { analysis, cachedAt: new Date().toISOString(), model: this.provider?.name || 'llm' };
+          }
+        }
+        if (Object.keys(entries).length > 0) this._cache.saveLLMClassifications(entries);
+      } catch (err) { logSwallowed(err, 'deep-analyzer:cache'); /* cache is best-effort */ }
+    }
 
     // Attach deep analysis to findings
     for (const finding of findings) {
@@ -310,6 +364,7 @@ export class DeepAnalyzer {
           sanitized:      analysis.sanitized,
           exploitability: analysis.exploitability,
           reasoning:      analysis.reasoning,
+          ...(analysis.triage         ? { triage:         analysis.triage }         : {}),
           ...(analysis.attackVector   ? { attackVector:   analysis.attackVector }   : {}),
           ...(analysis.businessImpact ? { businessImpact: analysis.businessImpact } : {}),
           ...(analysis.fix            ? { fix:            analysis.fix }            : {}),
@@ -348,7 +403,22 @@ export class DeepAnalyzer {
 
     const toReview   = findings.filter(f => triageMap.get(this._findingId(f)) === 'review');
     const toEscalate = findings.filter(f => triageMap.get(this._findingId(f)) === 'escalate');
-    const skipped    = findings.length - toReview.length - toEscalate.length;
+    const skippedFindings = findings.filter(f => {
+      const tier = triageMap.get(this._findingId(f));
+      return tier !== 'review' && tier !== 'escalate';
+    });
+    const skipped    = skippedFindings.length;
+
+    // Record Tier-1 'skip' decisions so audit.js accounts them in aiSuppressedFindings
+    for (const f of skippedFindings) {
+      results.set(this._findingId(f), {
+        tainted: false,
+        sanitized: true,
+        triage: 'skip',
+        exploitability: 'false_positive',
+        reasoning: 'Triaged out at Tier 1 as low-risk or non-exploitable.',
+      });
+    }
 
     this._skippedCount += skipped;
 
@@ -404,12 +474,11 @@ export class DeepAnalyzer {
       const prompt = `Triage these ${items.length} security findings. For each, decide: "skip" (obvious false-positive), "review" (needs deeper analysis), or "escalate" (confirmed critical, clear user-input-to-dangerous-sink path).\n\nFindings:\n${JSON.stringify(items, null, 2)}`;
 
       try {
-        const result = await this.provider.completeWithTools(
+        const result = await this.provider.completeStructured(
           TRIAGE_SYSTEM,
           prompt,
-          'triage_findings',
           TRIAGE_SCHEMA,
-          { maxTokens: 1024, ...(model ? { model } : {}) }
+          { maxTokens: 1024, toolName: 'triage_findings', ...(model ? { model } : {}) }
         );
 
         this._trackCost(prompt.length, JSON.stringify(result || '').length);
@@ -450,12 +519,11 @@ export class DeepAnalyzer {
       const prompt = `Analyze these ${items.length} security findings for taint reachability and exploitability.${projectContext}\n\nFindings:\n${JSON.stringify(items, null, 2)}`;
 
       try {
-        const result = await this.provider.completeWithTools(
+        const result = await this.provider.completeStructured(
           DEEP_SYSTEM,
           prompt,
-          'report_analysis',
           DEEP_ANALYSIS_SCHEMA,
-          { maxTokens: 1500, ...(model ? { model } : {}) }
+          { maxTokens: 1500, toolName: 'report_analysis', ...(model ? { model } : {}) }
         );
 
         this._trackCost(prompt.length, JSON.stringify(result || '').length);
@@ -469,7 +537,7 @@ export class DeepAnalyzer {
         try {
           const fallbackResult = await this._runSingleTierBatch(batch, context, model);
           for (const [id, analysis] of fallbackResult) results.set(id, analysis);
-        } catch { /* ignore */ }
+        } catch (err) { logSwallowed(err, 'deep-analyzer:tier-fallback'); /* ignore */ }
       }
     }
 
@@ -499,12 +567,11 @@ export class DeepAnalyzer {
       const prompt = `Perform full exploit-chain analysis on this security finding.\n\nFinding:\n${JSON.stringify(item, null, 2)}`;
 
       try {
-        const result = await this.provider.completeWithTools(
+        const result = await this.provider.completeStructured(
           EXPLOIT_SYSTEM,
           prompt,
-          'report_exploit_chain',
           EXPLOIT_SCHEMA,
-          { maxTokens: 2048, ...(model ? { model } : {}) }
+          { maxTokens: 2048, toolName: 'report_exploit_chain', ...(model ? { model } : {}) }
         );
 
         this._trackCost(prompt.length, JSON.stringify(result || '').length);
@@ -518,7 +585,7 @@ export class DeepAnalyzer {
         try {
           const fallback = await this._runDeepAnalysis([finding], context, this._isAnthropic ? TIER2_MODEL : null);
           for (const [id, analysis] of fallback) results.set(id, analysis);
-        } catch { /* ignore */ }
+        } catch (err) { logSwallowed(err, 'deep-analyzer:tier-fallback'); /* ignore */ }
       }
     }
 
@@ -602,7 +669,7 @@ export class DeepAnalyzer {
         if (this._playbookContext) {
           parts.push(`Repo playbook:\n${this._playbookContext}`);
         }
-      } catch { /* ignore */ }
+      } catch (err) { logSwallowed(err, 'deep-analyzer:context'); /* ignore */ }
     }
 
     // Single-run recon context
@@ -627,7 +694,8 @@ export class DeepAnalyzer {
     if (!finding.file) return '';
 
     try {
-      const content = fs.readFileSync(finding.file, 'utf-8');
+      const content = readFileCapped(finding.file);
+      if (content === null) return '';
       const lines = content.split('\n');
       const lineNum = finding.line || 1;
 
@@ -655,7 +723,7 @@ export class DeepAnalyzer {
         if (details.length > 0) {
           astHeader = `[AST Structural Context]\n${details.map(d => `* ${d}`).join('\n')}\n\n`;
         }
-      } catch { /* AST fallback */ }
+      } catch (err) { logSwallowed(err, 'deep-analyzer:ast-context'); /* AST fallback */ }
 
       let context;
       if (this.largeContext) {
@@ -680,7 +748,15 @@ export class DeepAnalyzer {
   }
 
   _findingId(finding) {
-    const file = finding.file ? path.basename(finding.file) : 'unknown';
+    let file = 'unknown';
+    if (finding.file) {
+      if (this._rootPath) {
+        file = displayPath(finding.file, this._rootPath);
+      } else {
+        const s = String(finding.file).replace(/\\/g, '/');
+        file = path.isAbsolute(finding.file) || s.startsWith('/') ? path.basename(finding.file) : s;
+      }
+    }
     return `${file}:${finding.line}:${finding.rule}`;
   }
 
@@ -697,11 +773,11 @@ export class DeepAnalyzer {
       .replace(/\s*```\s*$/i, '')
       .trim();
 
-    let parsed = null;
+    let parsed;
     try {
       parsed = JSON.parse(cleaned);
     } catch {
-      parsed = null;
+      // Fall back to extracting a JSON array from the surrounding prose.
     }
 
     // Reasoning models often emit prose before/after the JSON despite
@@ -711,12 +787,22 @@ export class DeepAnalyzer {
     }
     if (!Array.isArray(parsed)) return [];
 
-    return parsed.filter(item =>
-      item.findingId &&
-      typeof item.tainted === 'boolean' &&
-      typeof item.sanitized === 'boolean' &&
-      ['confirmed', 'likely', 'unlikely', 'false_positive'].includes(item.exploitability)
-    );
+    return parsed
+      .filter(item =>
+        item.findingId &&
+        typeof item.tainted === 'boolean' &&
+        typeof item.sanitized === 'boolean' &&
+        ['confirmed', 'likely', 'unlikely', 'false_positive'].includes(item.exploitability)
+      )
+      .map(item => ({
+        ...item,
+        // Fix suggestions only exist for actionable verdicts; normalize the
+        // rest to null so consumers (fix from-report) never act on them.
+        fix: (item.exploitability === 'confirmed' || item.exploitability === 'likely')
+          && typeof item.fix === 'string' && item.fix.trim()
+          ? item.fix
+          : null,
+      }));
   }
 
   /**
@@ -743,7 +829,7 @@ export class DeepAnalyzer {
             try {
               const candidate = JSON.parse(text.slice(start, i + 1));
               if (Array.isArray(candidate) && candidate.length > 0) return candidate;
-            } catch { /* not valid JSON — keep scanning */ }
+            } catch (err) { logSwallowed(err, 'deep-analyzer:json-scan'); /* not valid JSON — keep scanning */ }
             break;
           }
         }
@@ -758,9 +844,17 @@ export class DeepAnalyzer {
     return inputCost + outputCost;
   }
 
+  _deepCacheKey(finding) {
+    const base = this._cache && typeof this._cache.getLLMCacheKey === 'function'
+      ? this._cache.getLLMCacheKey(finding)
+      : this._findingId(finding);
+    return `deep:${base}:${this._isAnthropic ? 'tiered' : `${this.provider?.name || 'llm'}:${this.provider?.model || ''}`}`;
+  }
+
   getStats() {
     return {
       analyzedCount: this.analyzedCount,
+      cachedCount:   this._cachedCount,
       skippedCount:  this._skippedCount,
       tier2Count:    this._tier2Count,
       tier3Count:    this._tier3Count,

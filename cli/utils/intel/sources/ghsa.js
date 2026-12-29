@@ -8,7 +8,7 @@
  * captures advisories that may not yet be in OSV.
  */
 
-import { fetchJson, safeFetch } from '../http.js';
+import { safeFetch } from '../http.js';
 
 const BASE = 'https://api.github.com/advisories';
 const PER_PAGE = 100;

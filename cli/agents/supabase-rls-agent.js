@@ -7,7 +7,6 @@
  * unprotected storage operations, and anon-key data mutations.
  */
 
-import fs from 'fs';
 import path from 'path';
 import { BaseAgent, createFinding } from './base-agent.js';
 
@@ -19,7 +18,7 @@ export const CLIENT_PATTERNS = [
     regex: /SUPABASE_SERVICE_ROLE_KEY|service_role_key|serviceRoleKey|supabaseAdmin/g,
     severity: 'critical',
     cwe: 'CWE-798',
-    owasp: 'A07:2021',
+    owasp: 'A07:2025',
     description: 'Service role key bypasses RLS entirely. Never expose it in client-side code.',
     fix: 'Use the anon key on the client. Move service_role operations to a backend/edge function.',
   },
@@ -29,7 +28,7 @@ export const CLIENT_PATTERNS = [
     regex: /\.rpc\s*\(\s*['"][^'"]+['"]/g,
     severity: 'high',
     cwe: 'CWE-284',
-    owasp: 'A01:2021',
+    owasp: 'A01:2025',
     confidence: 'medium',
     description: 'Supabase .rpc() calls execute database functions that may bypass RLS policies.',
     fix: 'Ensure the underlying SQL function uses SECURITY DEFINER carefully, or set search_path.',
@@ -40,7 +39,7 @@ export const CLIENT_PATTERNS = [
     regex: /supabase\s*\.from\s*\(\s*['"][^'"]+['"]\s*\)\s*\.(?:insert|update|delete|upsert)\s*\(/g,
     severity: 'high',
     cwe: 'CWE-284',
-    owasp: 'A01:2021',
+    owasp: 'A01:2025',
     confidence: 'medium',
     description: 'Supabase data mutation without visible auth check. Ensure RLS policies protect this table.',
     fix: 'Verify RLS is enabled on the table and policies restrict mutations to authenticated users.',
@@ -51,7 +50,7 @@ export const CLIENT_PATTERNS = [
     regex: /supabase\s*\.storage\s*\.from\s*\(\s*['"][^'"]+['"]\s*\)\s*\.(?:upload|remove|move|createSignedUrl|list)\s*\(/g,
     severity: 'medium',
     cwe: 'CWE-284',
-    owasp: 'A01:2021',
+    owasp: 'A01:2025',
     confidence: 'medium',
     description: 'Supabase storage operation detected. Ensure storage policies restrict access.',
     fix: 'Configure storage bucket policies to require authentication.',

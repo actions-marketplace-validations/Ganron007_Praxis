@@ -11,10 +11,11 @@
  *            entropy heuristics cannot be expressed as a static pattern, so a bundle
  *            claiming to carry them is told so rather than quietly losing them.
  *
- * This is NOT a general Semgrep parser. Praxis has no YAML runtime dependency (five
- * runtime deps, none a YAML parser), so the canonical round-trip format is the JSON
- * written alongside the Semgrep YAML. Handing it Semgrep YAML gets a clear error
- * explaining the supported path instead of a silent failure.
+ * YAML import is a strict subset parser (CORE-21): Praxis has no YAML runtime
+ * dependency (five runtime deps, none a YAML parser), so only the exact shape
+ * `praxis rules export` emits is accepted — block scalars, anchors, flow maps
+ * and any other YAML construct are rejected with a stated reason instead of
+ * being silently misparsed. The JSON bundle remains the canonical format.
  *
  * What it produces is a real, runnable Praxis plugin, so an imported rule participates
  * in real scans rather than sitting inert on disk.
@@ -23,11 +24,96 @@
 import fs from 'fs';
 import path from 'path';
 
+const SEMGREP_SEVERITY_TO_PRAXIS = { ERROR: 'high', WARNING: 'medium', INFO: 'low' };
+
+/**
+ * Strict subset parser for the exact YAML shape `praxis rules export` emits:
+ *
+ *   - id: X
+ *     patterns:
+ *       - pattern-regex: '...'
+ *     message: '...'
+ *     severity: ERROR|WARNING|INFO
+ *     languages: [generic]
+ *     metadata:
+ *       cwe: '...'
+ *
+ * Anything outside this shape (block scalars, anchors/tags, flow mappings,
+ * tabs, unknown keys at rule level) throws with the line number — the caller
+ * surfaces it as an import error rather than guessing. Semgrep severities are
+ * lossy by construction (ERROR covers both critical and high); the mapping
+ * above is the documented reverse.
+ */
+export function parsePraxisSemgrepYamlSubset(text) {
+  const rules = [];
+  let current = null;
+  let inPatterns = false;
+  let inMetadata = false;
+
+  const unquote = (raw, lineNo) => {
+    const v = String(raw).trim();
+    if (v.startsWith("'")) {
+      if (v.length < 2 || !v.endsWith("'")) throw new Error(`unterminated single-quoted scalar at line ${lineNo}`);
+      return v.slice(1, -1).replace(/''/g, "'");
+    }
+    if (v.startsWith('"')) {
+      try { return JSON.parse(v); } catch { throw new Error(`invalid double-quoted scalar at line ${lineNo}`); }
+    }
+    if (/^[|>*&!]/.test(v)) {
+      throw new Error(`unsupported YAML construct at line ${lineNo} (block scalars/anchors are outside the Praxis subset)`);
+    }
+    return v;
+  };
+
+  const lines = String(text).split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx++) {
+    const raw = lines[idx];
+    const lineNo = idx + 1;
+    if (/\t/.test(raw)) throw new Error(`unsupported YAML construct at line ${lineNo} (tabs are outside the Praxis subset)`);
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = raw.length - raw.trimStart().length;
+
+    const idM = indent === 0 ? trimmed.match(/^-\s+id:\s*(.+)$/) : null;
+    if (idM) {
+      if (current) rules.push(current);
+      current = { id: unquote(idM[1], lineNo), pattern: null, severity: 'medium', description: null, cwe: null, owasp: null };
+      inPatterns = false;
+      inMetadata = false;
+      continue;
+    }
+    if (!current) throw new Error(`expected a rule entry ("- id: ...") at line ${lineNo}`);
+    if (/^patterns:\s*$/.test(trimmed)) { inPatterns = true; inMetadata = false; continue; }
+    if (/^metadata:\s*$/.test(trimmed)) { inMetadata = true; inPatterns = false; continue; }
+    const patternM = trimmed.match(/^-\s+pattern-regex:\s*(.+)$/);
+    if (patternM && inPatterns) { current.pattern = unquote(patternM[1], lineNo); continue; }
+    const messageM = trimmed.match(/^message:\s*(.+)$/);
+    if (messageM) { current.description = unquote(messageM[1], lineNo); continue; }
+    const severityM = trimmed.match(/^severity:\s*(\w+)\s*$/);
+    if (severityM) {
+      const mapped = SEMGREP_SEVERITY_TO_PRAXIS[severityM[1].toUpperCase()];
+      if (!mapped) throw new Error(`unsupported severity "${severityM[1]}" at line ${lineNo}`);
+      current.severity = mapped;
+      continue;
+    }
+    if (/^languages:\s*\[.*\]\s*$/.test(trimmed)) continue;
+    const metaM = inMetadata ? trimmed.match(/^([\w-]+):\s*(.+)$/) : null;
+    if (metaM) {
+      if (metaM[1] === 'cwe') current.cwe = unquote(metaM[2], lineNo);
+      else if (metaM[1] === 'owasp') current.owasp = unquote(metaM[2], lineNo);
+      continue;
+    }
+    throw new Error(`unsupported YAML construct at line ${lineNo}: ${trimmed.slice(0, 60)}`);
+  }
+  if (current) rules.push(current);
+  return { rules };
+}
+
 /**
  * Loads a portable bundle.
  *
- * @param {string} file  Path to `praxis-rules.json` (canonical) — Semgrep YAML is
- *                       rejected with an explanation.
+ * @param {string} file  Path to `praxis-rules.json` (canonical), or a
+ *                       Praxis-emitted Semgrep YAML (strict subset, above).
  * @returns {{ok: true, accepted: object[], rejected: object[], meta: object}
  *          | {ok: false, error: string}}
  */
@@ -36,21 +122,14 @@ export function loadPortableBundle(file) {
     return { ok: false, error: 'a bundle path is required' };
   }
   const ext = path.extname(file).toLowerCase();
-  if (ext === '.yaml' || ext === '.yml') {
-    return {
-      ok: false,
-      error:
-        'Semgrep YAML is an export format, not an import format. Praxis has no YAML ' +
-        'runtime dependency; import praxis-rules.json (written alongside the YAML) instead.',
-    };
-  }
-  if (ext !== '.json') {
-    return { ok: false, error: `unsupported bundle extension "${ext}" (expected .json)` };
+  if (ext !== '.json' && ext !== '.yaml' && ext !== '.yml') {
+    return { ok: false, error: `unsupported bundle extension "${ext}" (expected .json, .yaml, or .yml)` };
   }
 
   let data;
   try {
-    data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const text = fs.readFileSync(file, 'utf8');
+    data = ext === '.json' ? JSON.parse(text) : parsePraxisSemgrepYamlSubset(text);
   } catch (err) {
     return { ok: false, error: `could not read bundle: ${err.message}` };
   }
@@ -82,7 +161,6 @@ export function loadPortableBundle(file) {
     // Praxis executes JavaScript regexes, so convert the PCRE2 form back before use.
     const { pattern: jsPattern, flags } = toJsPattern(r.pattern);
     try {
-      // eslint-disable-next-line no-new
       new RegExp(jsPattern, flags);
     } catch (err) {
       rejected.push({ id: r.id, reason: `pattern does not compile in JavaScript: ${err.message}` });
@@ -129,12 +207,14 @@ export function toJsPattern(portablePattern) {
   let flags = '';
   let s = String(portablePattern);
 
-  s = s.replace(/^(?:\(\?([imsx]+)\))+/, (_m, group) => {
-    for (const f of group) {
+  while (true) {
+    const m = s.match(/^\(\?([imsx]+)\)/);
+    if (!m) break;
+    for (const f of m[1]) {
       if ('ims'.includes(f) && !flags.includes(f)) flags += f;
     }
-    return '';
-  });
+    s = s.slice(m[0].length);
+  }
 
   // PCRE2 \x{...} -> JS \u{...}
   s = s.replace(/\\x\{([0-9a-fA-F]+)\}/g, '\\u{$1}');
@@ -170,7 +250,8 @@ export function renderPlugin(accepted, { name = 'PortableRules' } = {}) {
   const rulesSource = accepted.map(r =>
     `  { rule: ${q(r.id)}, title: ${q(r.title)}, regex: new RegExp(${q(r.jsPattern)}, ${q(r.jsFlags)}),` +
     ` severity: ${q(r.severity)}, description: ${q(r.description)}, fix: ${q(r.fix)},` +
-    ` cwe: ${q(r.cwe)}, owasp: ${q(r.owasp)} }`
+    // null (not "") for absent tags: validateRuleRecord rejects "" cwe/owasp.
+    ` cwe: ${r.cwe ? q(r.cwe) : 'null'}, owasp: ${r.owasp ? q(r.owasp) : 'null'} }`
   ).join(',\n');
 
   return `/**
@@ -191,9 +272,13 @@ if (globalThis.__praxisAgentFramework) {
   ({ BaseAgent, createFinding } = globalThis.__praxisAgentFramework);
 } else {
   try {
-    ({ BaseAgent, createFinding } = await import('${packageRoot}')); // praxis-ignore AGENT_ESCALATED_PERMISSIONS — generated plugin importing the Praxis framework; same lines as plugin-loader.js
+    ({ BaseAgent, createFinding } = await import('${packageRoot}')); // praxis-ignore AGENT_ESCALATED_PERMISSIONS - generated plugin importing the Praxis framework; same lines as plugin-loader.js
   } catch {
-    ({ BaseAgent, createFinding } = await import('${packageRoot}/cli/index.js')); // praxis-ignore AGENT_ESCALATED_PERMISSIONS — generated plugin importing the Praxis framework; same lines as plugin-loader.js
+    try {
+      ({ BaseAgent, createFinding } = await import('${packageRoot}/cli/index.js')); // praxis-ignore AGENT_ESCALATED_PERMISSIONS - generated plugin importing the Praxis framework; same lines as plugin-loader.js
+    } catch {
+      ({ BaseAgent, createFinding } = await import('../../node_modules/${packageRoot}/cli/index.js'));
+    }
   }
 }
 
@@ -203,8 +288,8 @@ ${rulesSource}
 
 export default class ${className} extends BaseAgent {
   constructor() {
-    super('${className}', 'Portable rules imported from a Praxis rule bundle', 'custom');
-    this.category = 'custom';
+    super('${className}', 'Portable rules imported from a Praxis rule bundle', 'config');
+    this.category = 'config';
   }
 
   async analyze({ files = [] }) {
@@ -222,7 +307,7 @@ export default class ${className} extends BaseAgent {
 /** Writes the plugin into a directory, creating it if needed. */
 export function writePlugin(accepted, dir, opts = {}) {
   fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, 'portable-rules.js');
+  const file = path.join(dir, 'portable-rules.mjs');
   fs.writeFileSync(file, renderPlugin(accepted, opts), 'utf8');
   return file;
 }

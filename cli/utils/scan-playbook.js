@@ -36,6 +36,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import { resolveScanDirs } from '../core/results-dir.js';
 
 const PLAYBOOK_DIR  = '.praxis';
 const PLAYBOOK_FILE = 'playbook.md';
@@ -45,9 +46,11 @@ const HISTORY_FILE  = 'scan-history.json';
 const MIN_SCANS_FOR_PLAYBOOK = 2;
 
 export class ScanPlaybook {
-  constructor(rootPath) {
+  constructor(rootPath, options = {}) {
     this.rootPath     = rootPath;
-    this.playbookDir  = path.join(rootPath, PLAYBOOK_DIR);
+    this.playbookDir  = options.stateDir
+      ? path.resolve(options.stateDir)
+      : path.join(rootPath, PLAYBOOK_DIR);
     this.playbookPath = path.join(this.playbookDir, PLAYBOOK_FILE);
     this.historyPath  = path.join(this.playbookDir, HISTORY_FILE);
   }
@@ -211,9 +214,9 @@ export class ScanPlaybook {
     const frameworks = recon?.frameworks?.length ? recon.frameworks.join(', ') : 'unknown';
     const databases  = recon?.databases?.length  ? recon.databases.join(', ')  : 'none detected';
     const authPat    = recon?.authPatterns?.length ? recon.authPatterns.join(', ') : 'none detected';
-    const runtime    = recon?.runtime || 'unknown';
-    const packageManager = recon?.packageManager || 'unknown';
-    const language   = recon?.language || recon?.primaryLanguage || 'unknown';
+    const runtime    = recon?.runtime || (recon?.packageManagers?.length ? recon.packageManagers.join(', ') : 'unknown');
+    const packageManager = recon?.packageManager || (recon?.packageManagers?.length ? recon.packageManagers.join(', ') : 'unknown');
+    const language   = recon?.language || recon?.primaryLanguage || (recon?.languages?.length ? recon.languages.join(', ') : 'unknown');
 
     const suppressedSection = suppressedRules.length > 0
       ? suppressedRules.map(r => `- ${r}`).join('\n')
@@ -282,11 +285,15 @@ ${customNotes || '## Custom Notes\n\n_Add project-specific context here with: `p
 // CLI COMMAND  (praxis playbook)
 // =============================================================================
 
-import chalk from 'chalk';
-
 export async function playbookCommand(subcommand, args = [], options = {}) {
   const rootPath = path.resolve(options.path || '.');
-  const playbook = new ScanPlaybook(rootPath);
+  // Audits write the playbook under the externalized scan stateDir
+  // (resolveScanDirs — scan-results/<slug>), NOT <root>/.praxis. Resolve the
+  // same dir here or show/add-note can never find what scans produced
+  // (E2E defect, 2026-12-12). Fall back to the in-repo default on any error.
+  let stateDir;
+  try { stateDir = resolveScanDirs(rootPath).stateDir; } catch { stateDir = undefined; }
+  const playbook = new ScanPlaybook(rootPath, { stateDir });
 
   switch (subcommand) {
     case 'show':

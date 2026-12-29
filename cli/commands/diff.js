@@ -6,18 +6,18 @@
  * Much faster than a full audit — perfect for pre-commit hooks and PR reviews.
  *
  * USAGE:
- *   praxis diff              Scan uncommitted changes (staged + unstaged)
- *   praxis diff --staged     Scan only staged changes
- *   praxis diff HEAD~3       Scan changes in last 3 commits
- *   praxis diff main         Scan changes since branching from main
+ *   praxis scan changed              Scan uncommitted changes (staged + unstaged)
+ *   praxis scan changed --staged     Scan only staged changes
+ *   praxis scan changed HEAD~3       Scan changes in last 3 commits
+ *   praxis scan changed main         Scan changes since branching from main
  */
 
-import { execFileSync } from 'child_process';
+import { execFileSafe } from '../core/safe-exec.js';
 import path from 'path';
 import chalk from 'chalk';
 import ora from 'ora';
 import { displayPath } from '../core/paths.js';
-import { SECRET_PATTERNS, SECURITY_PATTERNS, SKIP_EXTENSIONS, SKIP_FILENAMES } from '../utils/patterns.js';
+import { SKIP_EXTENSIONS, SKIP_FILENAMES } from '../utils/patterns.js';
 import { buildOrchestrator } from '../agents/index.js';
 import { ScoringEngine } from '../agents/scoring-engine.js';
 
@@ -25,12 +25,13 @@ import { ScoringEngine } from '../agents/scoring-engine.js';
 // DIFF COMMAND
 // =============================================================================
 
-export async function diffCommand(ref, options) {
+export async function diffCommand(ref, options = {}) {
   const targetPath = options.path || process.cwd();
   const absolutePath = path.resolve(targetPath);
+  const machineOutput = !!options.json;
 
   // ── Get changed files from git ────────────────────────────────────────────
-  const spinner = ora(chalk.white('Getting changed files from git...')).start();
+  const spinner = machineOutput ? null : ora(chalk.white('Getting changed files from git...')).start();
 
   let gitArgs;
   if (options.staged) {
@@ -44,15 +45,19 @@ export async function diffCommand(ref, options) {
 
   let changedFiles;
   try {
-    const output = execFileSync('git', gitArgs, {
+    const output = execFileSafe('git', gitArgs, {
       cwd: absolutePath,
       encoding: 'utf-8',
       timeout: 10_000,
     }).trim();
 
     if (!output) {
-      spinner.succeed(chalk.green('No changed files detected'));
-      console.log(chalk.gray('\n  Nothing to scan. Your working tree is clean.\n'));
+      if (spinner) spinner.succeed(chalk.green('No changed files detected'));
+      if (machineOutput) {
+        console.log(JSON.stringify({ command: 'diff', ref: ref || (options.staged ? 'staged' : 'HEAD'), changedFiles: [], findings: [], totalFindings: 0 }, null, 2));
+      } else {
+        console.log(chalk.gray('\n  Nothing to scan. Your working tree is clean.\n'));
+      }
       return;
     }
 
@@ -69,12 +74,12 @@ export async function diffCommand(ref, options) {
         return true;
       });
 
-    spinner.succeed(chalk.white(`${changedFiles.length} changed file(s) to scan`));
+    if (spinner) spinner.succeed(chalk.white(`${changedFiles.length} changed file(s) to scan`));
   } catch (err) {
     // Fallback for repos with no commits yet
     if (err.message?.includes('unknown revision')) {
       try {
-        const output = execFileSync('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMR'], {
+        const output = execFileSafe('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMR'], {
           cwd: absolutePath,
           encoding: 'utf-8',
           timeout: 10_000,
@@ -94,59 +99,76 @@ export async function diffCommand(ref, options) {
           });
 
         if (!changedFiles.length) {
-          spinner.succeed(chalk.green('No changed files detected'));
+          if (spinner) spinner.stop();
+          if (options.json) {
+            console.log(JSON.stringify({ command: 'diff', ref: ref || (options.staged ? '--staged' : 'HEAD'), changedFiles: [], findings: [], totalFindings: 0 }, null, 2));
+          } else if (spinner) {
+            spinner.succeed(chalk.green('No changed files detected'));
+          }
           return;
         }
-        spinner.succeed(chalk.white(`${changedFiles.length} changed file(s) to scan`));
+        if (spinner) spinner.succeed(chalk.white(`${changedFiles.length} changed file(s) to scan`));
       } catch {
-        spinner.fail(chalk.red('Not a git repository or git not available'));
-        process.exit(1);
+        if (spinner) spinner.fail(chalk.red('Not a git repository or git not available'));
+        else console.error('Not a git repository or git not available');
+        process.exitCode = 1;
+        return;
       }
     } else {
-      spinner.fail(chalk.red('Failed to get changed files from git'));
+      if (spinner) spinner.fail(chalk.red('Failed to get changed files from git'));
       console.error(chalk.gray(`  ${err.message}`));
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
   }
 
   if (changedFiles.length === 0) {
-    console.log(chalk.gray('\n  No scannable files in the diff.\n'));
+    if (options.json) {
+      console.log(JSON.stringify({ command: 'diff', ref: ref || (options.staged ? '--staged' : 'HEAD'), changedFiles: [], findings: [], totalFindings: 0 }, null, 2));
+    } else {
+      console.log(chalk.gray('\n  No scannable files in the diff.\n'));
+    }
     return;
   }
 
   // ── Print header ──────────────────────────────────────────────────────────
-  console.log();
-  console.log(chalk.cyan('═'.repeat(60)));
-  console.log(chalk.cyan.bold('  Praxis — Diff Scan'));
-  console.log(chalk.cyan('═'.repeat(60)));
-  console.log();
-  console.log(chalk.gray(`  Scanning ${changedFiles.length} changed file(s):`));
-  for (const f of changedFiles.slice(0, 10)) {
-    console.log(chalk.gray(`    ${path.relative(absolutePath, f)}`));
+  if (!machineOutput) {
+    console.log();
+    console.log(chalk.cyan('═'.repeat(60)));
+    console.log(chalk.cyan.bold('  Praxis — Diff Scan'));
+    console.log(chalk.cyan('═'.repeat(60)));
+    console.log();
+    console.log(chalk.gray(`  Scanning ${changedFiles.length} changed file(s):`));
+    for (const f of changedFiles.slice(0, 10)) {
+      console.log(chalk.gray(`    ${path.relative(absolutePath, f)}`));
+    }
+    if (changedFiles.length > 10) {
+      console.log(chalk.gray(`    ... and ${changedFiles.length - 10} more`));
+    }
+    console.log();
   }
-  if (changedFiles.length > 10) {
-    console.log(chalk.gray(`    ... and ${changedFiles.length - 10} more`));
-  }
-  console.log();
 
   // ── Run agents on changed files only ──────────────────────────────────────
-  const agentSpinner = ora(chalk.white('Running security agents on diff...')).start();
+  const agentSpinner = machineOutput ? null : ora(chalk.white('Running security agents on diff...')).start();
 
   const orchestrator = buildOrchestrator();
   const results = await orchestrator.runAll(absolutePath, {
+    quiet: machineOutput,
     timeout: options.timeout ?? 30_000,
     changedFiles,
   });
 
   const findings = results.findings || [];
-  agentSpinner.succeed(
-    findings.length === 0
-      ? chalk.green('No security issues in changed files')
-      : chalk.yellow(`${findings.length} finding(s) in changed files`)
-  );
+  if (agentSpinner) {
+    agentSpinner.succeed(
+      findings.length === 0
+        ? chalk.green('No security issues in changed files')
+        : chalk.yellow(`${findings.length} finding(s) in changed files`)
+    );
+  }
 
   // ── Score ─────────────────────────────────────────────────────────────────
-  if (findings.length > 0) {
+  if (!machineOutput && findings.length > 0) {
     const scoringEngine = new ScoringEngine();
     const scoreResult = scoringEngine.compute(findings, []);
     scoreResult.score = Math.round(scoreResult.score * 10) / 10;
@@ -183,19 +205,22 @@ export async function diffCommand(ref, options) {
 
   // ── JSON output ───────────────────────────────────────────────────────────
   if (options.json) {
-    const output = {
+    const out = {
       command: 'diff',
       ref: ref || (options.staged ? '--staged' : 'HEAD'),
-      changedFiles: changedFiles.map(f => path.relative(absolutePath, f)),
-      findings,
+      changedFiles: changedFiles.map(f => displayPath(f, absolutePath)),
+      findings: findings.map(f => ({ ...f, file: displayPath(f.file || '', absolutePath) })),
       totalFindings: findings.length,
     };
-    console.log(JSON.stringify(output, null, 2));
+    console.log(JSON.stringify(out, null, 2));
+    process.exitCode = findings.length > 0 ? 1 : 0;
+    return;
   }
 
   console.log();
   console.log(chalk.cyan('═'.repeat(60)));
   console.log();
 
-  process.exit(findings.length > 0 ? 1 : 0);
+  process.exitCode = findings.length > 0 ? 1 : 0;
+  return;
 }

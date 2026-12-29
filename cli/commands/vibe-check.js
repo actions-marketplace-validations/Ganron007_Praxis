@@ -6,8 +6,8 @@
  * Same security scan as `audit`, but with personality.
  *
  * USAGE:
- *   npx praxis-sec vibe-check [path]     Run a vibe check
- *   npx praxis-sec vibe-check . --badge  Generate a markdown badge
+ *   npx praxis-sec vibe [path]     Run a vibe check
+ *   npx praxis-sec vibe . --badge  Generate a markdown badge
  *
  * OUTPUT:
  *   Big ASCII art grade, emoji severity indicators,
@@ -22,16 +22,7 @@ import { displayPath } from '../core/paths.js';
 import { buildOrchestrator } from '../agents/index.js';
 import { ScoringEngine } from '../agents/scoring-engine.js';
 import { runDepsAudit } from './deps.js';
-import {
-  SECRET_PATTERNS,
-  SKIP_DIRS,
-  SKIP_EXTENSIONS,
-  SKIP_FILENAMES,
-  MAX_FILE_SIZE,
-  loadGitignorePatterns
-} from '../utils/patterns.js';
-import { isHighEntropyMatch, getConfidence, isDocumentedSecretExample } from '../utils/entropy.js';
-import fg from '../core/glob.js';
+import { discoverProjectFiles, scanFileSecrets } from '../core/scanner.js';
 
 // =============================================================================
 // VIBES DATA
@@ -106,7 +97,8 @@ export async function vibeCheckCommand(targetPath = '.', options = {}) {
 
   if (!fs.existsSync(absolutePath)) {
     console.error(chalk.red(`Path does not exist: ${absolutePath}`));
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   const projectName = path.basename(absolutePath);
@@ -125,30 +117,7 @@ export async function vibeCheckCommand(targetPath = '.', options = {}) {
   const secretFindings = [];
 
   for (const file of allFiles) {
-    try {
-      const content = fs.readFileSync(file, 'utf-8');
-      const lines = content.split('\n');
-      for (let lineNum = 0; lineNum < lines.length; lineNum++) {
-        const line = lines[lineNum];
-        if (/praxis-ignore/i.test(line)) continue;
-        for (const pattern of SECRET_PATTERNS) {
-          pattern.pattern.lastIndex = 0;
-          let match;
-          while ((match = pattern.pattern.exec(line)) !== null) {
-            if (isDocumentedSecretExample(pattern.name, match[0])) continue;
-            if (pattern.requiresEntropyCheck && !isHighEntropyMatch(match[0])) continue;
-            secretFindings.push({
-              file, line: lineNum + 1, column: match.index + 1,
-              matched: match[0], severity: pattern.severity,
-              category: pattern.category || 'secrets',
-              rule: pattern.name, title: pattern.name.replace(/_/g, ' '),
-              description: pattern.description,
-              confidence: getConfidence(pattern, match[0]),
-            });
-          }
-        }
-      }
-    } catch { /* skip */ }
+    secretFindings.push(...scanFileSecrets(file, { file, defaultCategory: 'secrets', dedupBy: 'none' }));
   }
 
   // ── Agent Scan ──────────────────────────────────────────────────────────
@@ -234,7 +203,7 @@ export async function vibeCheckCommand(targetPath = '.', options = {}) {
     const badgeColor = {
       A: 'brightgreen', B: 'blue', C: 'yellow', D: 'orange', F: 'red',
     }[scoreResult.grade.letter] || 'lightgrey';
-    const badgeUrl = `https://img.shields.io/badge/ship--safe-${score}%2F100_${scoreResult.grade.letter}-${badgeColor}`;
+    const badgeUrl = `https://img.shields.io/badge/praxis--sec-${score}%2F100_${scoreResult.grade.letter}-${badgeColor}`;
     const badgeMd = `[![Praxis Score](${badgeUrl})]()`;
 
     console.log(chalk.white.bold('  Markdown badge:'));
@@ -245,13 +214,13 @@ export async function vibeCheckCommand(targetPath = '.', options = {}) {
     const readmePath = path.join(absolutePath, 'README.md');
     if (fs.existsSync(readmePath)) {
       const readme = fs.readFileSync(readmePath, 'utf-8');
-      if (!readme.includes('ship--safe')) {
+      if (!readme.includes('praxis--sec')) {
         console.log(chalk.gray('  Add this badge to your README.md to show off your security score!'));
       }
     }
   }
 
-  process.exit(allFindings.length > 0 || depVulns.length > 0 ? 1 : 0);
+  process.exitCode = allFindings.length > 0 || depVulns.length > 0 ? 1 : 0;
 }
 
 // =============================================================================
@@ -259,20 +228,5 @@ export async function vibeCheckCommand(targetPath = '.', options = {}) {
 // =============================================================================
 
 async function findFiles(rootPath) {
-  const globIgnore = Array.from(SKIP_DIRS).map(dir => `**/${dir}/**`);
-  const gitignoreGlobs = loadGitignorePatterns(rootPath);
-  globIgnore.push(...gitignoreGlobs);
-
-  const files = await fg('**/*', {
-    cwd: rootPath, absolute: true, onlyFiles: true, ignore: globIgnore, dot: true,
-  });
-
-  return files.filter(file => {
-    const ext = path.extname(file).toLowerCase();
-    if (SKIP_EXTENSIONS.has(ext)) return false;
-    if (SKIP_FILENAMES.has(path.basename(file))) return false;
-    if (path.basename(file).endsWith('.min.js') || path.basename(file).endsWith('.min.css')) return false;
-    try { if (fs.statSync(file).size > MAX_FILE_SIZE) return false; } catch { return false; }
-    return true;
-  });
+  return discoverProjectFiles(rootPath, { includeTests: true });
 }

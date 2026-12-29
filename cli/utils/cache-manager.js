@@ -20,6 +20,7 @@ import path from 'path';
 import { displayPath } from '../core/paths.js';
 import crypto from 'crypto';
 import { toolVersion } from '../core/version.js';
+import { redactFinding, isSecretFinding, redactSecret } from '../core/output/redact.js';
 
 // The cache is keyed on the tool version, so a stale one would silently reuse stale
 // findings. It comes from the single source in `cli/core/version.js`, which reports
@@ -27,16 +28,48 @@ import { toolVersion } from '../core/version.js';
 // under 'unknown' simply never matches, which is the safe direction.
 const PACKAGE_VERSION = toolVersion();
 
+// Data corpora ship inside the tarball and can change without a version bump
+// (documented-secret examples, ThreatPack seed, ATLAS/EAA catalogs, probe
+// corpus). Fold their content hash into the cache version so a corpus update
+// invalidates cached findings instead of silently reusing them (final-QA
+// defect: an updated documented-secret-examples.json still yielded the stale
+// cached AWS-example finding at the same tool version).
+const DATA_CORPUS_FILES = [
+  '../data/documented-secret-examples.json',
+  '../data/threatpacks/latest.json',
+  '../data/eaa-catalog.json',
+  '../data/atlas-knowledge.json',
+  '../data/known-mcps.json',
+  '../data/probes/prompt-injection-corpus.json',
+];
+
+export function dataCorpusHash(files = DATA_CORPUS_FILES) {
+  try {
+    const h = crypto.createHash('sha256');
+    for (const f of files) {
+      h.update(f);
+      h.update(fs.readFileSync(new URL(f, import.meta.url)));
+    }
+    return h.digest('hex').slice(0, 16);
+  } catch { return 'nodata'; }
+}
+
+const CACHE_VERSION = `${PACKAGE_VERSION}+data:${dataCorpusHash()}`;
+
 // Cache TTL: 24 hours
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 export class CacheManager {
   /**
    * @param {string} rootPath — Absolute path to project root
+   * @param {object} [options]
+   * @param {string} [options.stateDir] — External state dir (never write into scanned repo)
    */
-  constructor(rootPath) {
+  constructor(rootPath, options = {}) {
     this.rootPath = rootPath;
-    this.cacheDir = path.join(rootPath, '.praxis');
+    this.cacheDir = options.stateDir
+      ? path.resolve(options.stateDir)
+      : path.join(rootPath, '.praxis');
     this.cachePath = path.join(this.cacheDir, 'context.json');
     this.cache = null;
   }
@@ -52,7 +85,7 @@ export class CacheManager {
       const cache = JSON.parse(raw);
 
       // Version mismatch — patterns may have changed
-      if (cache.version !== PACKAGE_VERSION) return null;
+      if (cache.version !== CACHE_VERSION) return null;
 
       // TTL expired
       const age = Date.now() - new Date(cache.generatedAt).getTime();
@@ -103,8 +136,6 @@ export class CacheManager {
     let newCount = 0;
     let modifiedCount = 0;
 
-    const currentSet = new Set(currentFiles);
-
     for (const file of currentFiles) {
       const relPath = path.relative(this.rootPath, file).replace(/\\/g, '/');
       const cached = cachedIndex[relPath];
@@ -141,9 +172,8 @@ export class CacheManager {
       // File unchanged — reuse cached findings
       unchangedCount++;
       if (cachedFindings[relPath]) {
-        // Restore absolute paths for cached findings
         for (const finding of cachedFindings[relPath]) {
-          reusedFindings.push({ ...finding, file });
+          reusedFindings.push({ ...finding, file: relPath });
         }
       }
     }
@@ -203,25 +233,29 @@ export class CacheManager {
       for (const f of allFindings) {
         const relPath = displayPath(f.file, this.rootPath);
         if (!lastFindings[relPath]) lastFindings[relPath] = [];
-        // Store a lightweight copy (no absolute paths)
+        const safe = redactFinding(f);
         lastFindings[relPath].push({
-          line: f.line,
-          column: f.column,
-          severity: f.severity,
-          category: f.category,
-          rule: f.rule,
-          title: f.title,
-          description: f.description,
-          matched: f.matched,
-          confidence: f.confidence,
-          cwe: f.cwe,
-          owasp: f.owasp,
-          fix: f.fix,
+          line: safe.line,
+          column: safe.column,
+          severity: safe.severity,
+          category: safe.category,
+          rule: safe.rule,
+          title: safe.title,
+          description: safe.description,
+          matched: safe.matched,
+          confidence: safe.confidence,
+          cwe: safe.cwe,
+          owasp: safe.owasp,
+          fix: safe.fix,
+          ...(safe.standards ? { standards: safe.standards } : {}),
+          ...(safe.deepAnalysis ? { deepAnalysis: safe.deepAnalysis } : {}),
+          ...(safe.eaa ? { eaa: safe.eaa } : {}),
+          ...(safe.source ? { source: safe.source } : {}),
         });
       }
 
       const cache = {
-        version: PACKAGE_VERSION,
+        version: CACHE_VERSION,
         generatedAt: new Date().toISOString(),
         rootPath: this.rootPath,
         recon: recon || null,
@@ -265,8 +299,16 @@ export class CacheManager {
   /**
    * Generate a cache key for an LLM classification.
    */
-  getLLMCacheKey(finding) {
-    const data = `${finding.file}:${finding.line}:${finding.rule}:${finding.matched || ''}`;
+  getLLMCacheKey(finding, sourceTag = '') {
+    // sourceTag partitions verdicts by producing model: without it, a verdict
+    // from one model (e.g. a hosted gateway) is silently reused for another
+    // (e.g. a local 1B model) for the full 7-day TTL (final-QA defect).
+    // Canonicalize `matched`: cached findings carry the REDACTED form (save
+    // path applies redactFinding), so hashing raw matched missed every warm
+    // run for secret findings. Redacted form is stable across both shapes.
+    const rawMatched = finding.matched ? String(finding.matched) : '';
+    const matchedPart = !rawMatched ? '' : (isSecretFinding(finding) ? redactSecret(rawMatched) : rawMatched.slice(0, 160));
+    const data = `${sourceTag}|${finding.file}:${finding.line}:${finding.rule}:${matchedPart}`;
     return crypto.createHash('sha256').update(data).digest('hex').slice(0, 16);
   }
 

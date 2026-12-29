@@ -123,7 +123,7 @@ export class PolicyEngine {
         if (!match) return false;
         const val = parseInt(match[1], 10);
         const unit = match[2].toLowerCase();
-        const mult = { s: 1000, m: 60000, h: 3600000, d: 86400000 }[unit] || 86400000;
+        const mult = { s: 1000, m: 60000, h: 3600000, d: 86400000, y: 365 * 86400000 }[unit] || 86400000;
         return (Date.now() - publishedDate.getTime()) > val * mult;
       };
 

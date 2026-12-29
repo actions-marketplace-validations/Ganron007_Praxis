@@ -48,6 +48,7 @@ function parseRules(toml) {
     let collectingMultiline = null;
     let multilineBuf = '';
 
+    let inSubtable = false;
     for (const line of lines) {
       if (collectingMultiline) {
         if (line.includes("'''")) {
@@ -61,8 +62,12 @@ function parseRules(toml) {
         continue;
       }
 
-      // Stop at next section
-      if (/^\[/.test(line.trim())) break;
+      // Subtables like [rules.allowlist] have their own regex/paths; ignore them without discarding prior rule fields
+      if (/^\[/.test(line.trim())) {
+        inSubtable = true;
+        continue;
+      }
+      if (inSubtable) continue;
 
       const m = line.match(/^\s*(id|description|regex|tags)\s*=\s*(.*)$/);
       if (!m) continue;

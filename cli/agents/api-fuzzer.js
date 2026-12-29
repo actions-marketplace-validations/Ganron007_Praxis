@@ -1,11 +1,15 @@
 /**
- * APIFuzzer Agent
- * ================
+ * APIFuzzer Agent (static API surface auditor)
+ * ==============================================
  *
  * Static analysis of API endpoints for security anti-patterns.
  * Checks authentication, authorization, input validation,
  * rate limiting, CORS, error handling, data exposure,
  * mass assignment, GraphQL, file uploads, and pagination.
+ *
+ * Naming note: despite the historical class name, this agent performs NO
+ * dynamic fuzzing — it is a static pattern auditor. Live/dynamic API testing
+ * belongs to RedStrike. The class name is retained as a public API alias.
  */
 
 import path from 'path';
@@ -19,7 +23,7 @@ export const PATTERNS = [
     regex: /(?:app|router)\.(?:post|put|patch|delete)\s*\(\s*['"][^'"]+['"]\s*,\s*(?:async\s+)?(?:\(req|function)/g,
     severity: 'high',
     cwe: 'CWE-306',
-    owasp: 'A07:2021',
+    owasp: 'A07:2025',
     confidence: 'medium',
     description: 'State-changing API route without visible auth middleware. Verify authentication is enforced.',
     fix: 'Add auth middleware: router.post("/api/data", authMiddleware, handler)',
@@ -32,7 +36,7 @@ export const PATTERNS = [
     regex: /(?:req\.body|request\.body|ctx\.request\.body)\s*(?:;|\))/g,
     severity: 'medium',
     cwe: 'CWE-20',
-    owasp: 'A03:2021',
+    owasp: 'A05:2025',
     confidence: 'low',
     description: 'Request body used without validation. Validate with Zod, Joi, or Yup.',
     fix: 'Validate: const data = schema.parse(req.body) using Zod or similar',
@@ -43,7 +47,7 @@ export const PATTERNS = [
     regex: /\.\.\.\s*(?:req\.body|request\.body|ctx\.request\.body)/g,
     severity: 'high',
     cwe: 'CWE-915',
-    owasp: 'A01:2021',
+    owasp: 'A01:2025',
     description: 'Spreading request body enables mass assignment. Only use allowed fields.',
     fix: 'Destructure specific fields: const { name, email } = req.body',
   },
@@ -55,7 +59,7 @@ export const PATTERNS = [
     regex: /(?:res\.(?:json|send|status)|ctx\.body)\s*\(\s*(?:\{[^}]*(?:err\.stack|error\.stack|err\.message|error\.message)|err\b|error\b)/g,
     severity: 'medium',
     cwe: 'CWE-209',
-    owasp: 'A05:2021',
+    owasp: 'A02:2025',
     description: 'Error details sent in API response leak internal information.',
     fix: 'Log errors server-side. Return generic message: res.status(500).json({ error: "Internal error" })',
   },
@@ -67,7 +71,7 @@ export const PATTERNS = [
     regex: /(?:res\.json|res\.send|ctx\.body)\s*\(\s*(?:user|users|record|result|data|row|document)\s*\)/g,
     severity: 'medium',
     cwe: 'CWE-200',
-    owasp: 'A01:2021',
+    owasp: 'A01:2025',
     confidence: 'low',
     description: 'Returning full DB objects may expose sensitive fields (password, email, etc.).',
     fix: 'Select specific fields: res.json({ id: user.id, name: user.name })',
@@ -80,7 +84,7 @@ export const PATTERNS = [
     regex: /(?:multer|formidable|busboy|multiparty)\s*\(/g,
     severity: 'medium',
     cwe: 'CWE-434',
-    owasp: 'A04:2021',
+    owasp: 'A06:2025',
     confidence: 'low',
     description: 'File upload handler detected. Ensure file type validation, size limits, and secure storage.',
     fix: 'Add: fileFilter, limits: { fileSize: 5*1024*1024 }, and validate MIME type',
@@ -91,7 +95,7 @@ export const PATTERNS = [
     regex: /\b(?:file|upload|uploadedFile|req\.file|request\.file)\.originalname\s*(?:\)|;)/g,
     severity: 'high',
     cwe: 'CWE-434',
-    owasp: 'A04:2021',
+    owasp: 'A06:2025',
     confidence: 'low',
     description: 'File upload using original filename without type validation.',
     fix: 'Validate file extension and MIME type. Generate random filenames for storage.',
@@ -102,7 +106,7 @@ export const PATTERNS = [
     regex: /path\.join\s*\([^)]*(?:\b(?:req|request)\.(?:files?|body|query|params)\b|\b[\w$]+\.originalname\b)/g,
     severity: 'critical',
     cwe: 'CWE-22',
-    owasp: 'A01:2021',
+    owasp: 'A01:2025',
     description: 'User-supplied filename in path construction enables directory traversal.',
     fix: 'Generate random filename: crypto.randomUUID() + path.extname(file.originalname)',
   },
@@ -114,7 +118,7 @@ export const PATTERNS = [
     regex: /introspection\s*:\s*true/g,
     severity: 'medium',
     cwe: 'CWE-200',
-    owasp: 'A05:2021',
+    owasp: 'A02:2025',
     description: 'GraphQL introspection enabled. Exposes full schema to attackers in production.',
     fix: 'Disable in production: introspection: process.env.NODE_ENV !== "production"',
   },
@@ -146,7 +150,7 @@ export const PATTERNS = [
     regex: /(?:app|router)\.(?:get|post|all)\s*\(\s*['"]\/(?:debug|test|admin|internal|_internal|healthcheck\/debug)/gi,
     severity: 'high',
     cwe: 'CWE-489',
-    owasp: 'A05:2021',
+    owasp: 'A02:2025',
     description: 'Debug/test/admin endpoint detected. Ensure it is not accessible in production.',
     fix: 'Remove debug endpoints or protect with auth + environment check',
   },
@@ -158,7 +162,7 @@ export const PATTERNS = [
     regex: /app\.(?:use|listen)\s*\(/g,
     severity: 'low',
     cwe: 'CWE-693',
-    owasp: 'A05:2021',
+    owasp: 'A02:2025',
     confidence: 'low',
     description: 'Express app without helmet middleware. Missing security headers (CSP, HSTS, etc.).',
     fix: 'Add helmet: app.use(helmet()) for automatic security headers',
@@ -171,7 +175,7 @@ export const PATTERNS = [
     regex: /(?:url|endpoint|href)\s*[:=]\s*[`"'][^`"']*\?[^`"']*(?:key|token|secret|password|apiKey|api_key)\s*=/gi,
     severity: 'high',
     cwe: 'CWE-598',
-    owasp: 'A02:2021',
+    owasp: 'A04:2025',
     description: 'API key or secret passed in URL query parameter. URLs are logged in server logs, browser history, and proxies.',
     fix: 'Move secrets to request headers (e.g., Authorization, x-api-key) instead of URL parameters.',
   },
@@ -181,7 +185,7 @@ export const PATTERNS = [
     regex: /(?:app|router)\.(?:get|post)\s*\(\s*['"][^'"]*(?::token|:apiKey|:password|:secret|:key)\b/g,
     severity: 'high',
     cwe: 'CWE-598',
-    owasp: 'A04:2021',
+    owasp: 'A06:2025',
     description: 'Sensitive data in URL parameters gets logged in server logs, browser history, and proxies.',
     fix: 'Move sensitive data to request headers or body',
   },
@@ -229,7 +233,7 @@ const OPENAPI_PATTERNS = [
     regex: /(?:openapi|swagger)\s*:\s*["']?[23]\./g,
     severity: 'high',
     cwe: 'CWE-306',
-    owasp: 'A07:2021',
+    owasp: 'A07:2025',
     confidence: 'medium',
     description: 'OpenAPI spec detected without security schemes. API endpoints may be unprotected.',
     fix: 'Add securityDefinitions/securitySchemes to your OpenAPI spec',
@@ -300,7 +304,7 @@ export class APIFuzzer extends BaseAgent {
         matched: 'No rate-limiting middleware found',
         confidence: 'medium',
         cwe: 'CWE-307',
-        owasp: 'A07:2021',
+        owasp: 'A07:2025',
         fix: 'Add rate limiting: npm i express-rate-limit && app.use(rateLimit({ windowMs: 15*60*1000, max: 100 }))',
       }));
     }

@@ -12,10 +12,10 @@
  *   - GitHub CLI (`gh`) installed for PR creation, OR GITHUB_TOKEN + repo info
  *
  * USAGE:
- *   npx praxis-sec autofix                        Auto-fix from last report
- *   npx praxis-sec autofix --report report.json   Auto-fix from specific report
- *   npx praxis-sec autofix --dry-run              Preview fixes without applying
- *   npx praxis-sec autofix --severity high        Only fix critical+high findings
+ *   npx praxis-sec fix from-report                        Auto-fix from last report
+ *   npx praxis-sec fix from-report --report report.json   Auto-fix from specific report
+ *   npx praxis-sec fix from-report --dry-run              Preview fixes without applying
+ *   npx praxis-sec fix from-report --severity high        Only fix critical+high findings
  *
  * SAFETY:
  *   - Never auto-commits secrets, config files, or .env
@@ -26,7 +26,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { execFileSync, execSync } from 'child_process';
+import { execFileSafe } from '../core/safe-exec.js';
 import chalk from 'chalk';
 import * as output from '../utils/output.js';
 import { resolveProjectFile } from '../core/fs.js';
@@ -67,7 +67,8 @@ export async function autofixCommand(options = {}) {
   if (!reportPath || !fs.existsSync(reportPath)) {
     output.error('No report found. Run `npx praxis-sec audit . --deep --json` first, or pass --report <path>.');
     console.log(chalk.gray('  The --deep flag enables Tier 3 exploit-chain analysis that generates fix suggestions.'));
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   // ── Load Report ─────────────────────────────────────────────────────────
@@ -76,7 +77,8 @@ export async function autofixCommand(options = {}) {
     report = JSON.parse(fs.readFileSync(reportPath, 'utf-8'));
   } catch (err) {
     output.error(`Failed to parse report: ${err.message}`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   const findings = report.findings ?? [];
@@ -142,13 +144,14 @@ export async function autofixCommand(options = {}) {
   // ── Check git state ──────────────────────────────────────────────────────
   if (!isGitRepo(rootPath)) {
     output.error('Not a git repository. Autofix requires git.');
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   const currentBranch = getCurrentBranch(rootPath);
   const protectedBranches = ['main', 'master', 'develop', 'dev', 'production', 'staging'];
   if (protectedBranches.includes(currentBranch)) {
-    // Work on a new branch instead
+    console.log(chalk.gray(`  Protected branch (${currentBranch}) — isolating fixes in a new branch.`));
   }
 
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -156,10 +159,11 @@ export async function autofixCommand(options = {}) {
 
   console.log(chalk.gray(`  Creating branch: ${branchName}`));
   try {
-    execFileSync('git', ['checkout', '-b', branchName], { cwd: rootPath, stdio: 'pipe' });
+    execFileSafe('git', ['checkout', '-b', branchName], { cwd: rootPath, stdio: 'pipe' });
   } catch (err) {
     output.error(`Failed to create branch: ${err.message}`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   // ── Apply fixes ──────────────────────────────────────────────────────────
@@ -186,8 +190,8 @@ export async function autofixCommand(options = {}) {
   if (applied.length === 0) {
     console.log(chalk.yellow('\n  No files were changed. Cleaning up branch...'));
     try {
-      execFileSync('git', ['checkout', currentBranch], { cwd: rootPath, stdio: 'pipe' });
-      execFileSync('git', ['branch', '-D', branchName], { cwd: rootPath, stdio: 'pipe' });
+      execFileSafe('git', ['checkout', currentBranch], { cwd: rootPath, stdio: 'pipe' });
+      execFileSafe('git', ['branch', '-D', branchName], { cwd: rootPath, stdio: 'pipe' });
     } catch { /* ignore cleanup errors */ }
     return;
   }
@@ -197,7 +201,7 @@ export async function autofixCommand(options = {}) {
 
   try {
     const filesToStage = [...new Set(applied.map(f => path.resolve(rootPath, f.file)))];
-    execFileSync('git', ['add', ...filesToStage], { cwd: rootPath, stdio: 'pipe' });
+    execFileSafe('git', ['add', ...filesToStage], { cwd: rootPath, stdio: 'pipe' });
 
     const commitMsg = [
       `fix(security): apply praxis autofix annotations`,
@@ -209,19 +213,20 @@ export async function autofixCommand(options = {}) {
       'Review each annotation and apply the suggested code change.',
     ].join('\n');
 
-    execFileSync('git', ['commit', '-m', commitMsg], { cwd: rootPath, stdio: 'pipe' });
+    execFileSafe('git', ['commit', '-m', commitMsg], { cwd: rootPath, stdio: 'pipe' });
     console.log(chalk.green('  Committed.'));
   } catch (err) {
     output.error(`Commit failed: ${err.message}`);
     // Restore branch state
-    try { execFileSync('git', ['checkout', currentBranch], { cwd: rootPath, stdio: 'pipe' }); } catch { /* ignore */ }
-    process.exit(1);
+    try { execFileSafe('git', ['checkout', currentBranch], { cwd: rootPath, stdio: 'pipe' }); } catch { /* ignore */ }
+    process.exitCode = 1;
+    return;
   }
 
   // ── Push and open PR ─────────────────────────────────────────────────────
   console.log(chalk.gray('  Pushing branch...'));
   try {
-    execFileSync('git', ['push', '-u', 'origin', branchName], { cwd: rootPath, stdio: 'pipe' });
+    execFileSafe('git', ['push', '-u', 'origin', branchName], { cwd: rootPath, stdio: 'pipe' });
   } catch (err) {
     console.log(chalk.yellow(`  Push failed: ${err.message}`));
     console.log(chalk.gray(`  Branch created locally: ${branchName}`));
@@ -238,7 +243,7 @@ export async function autofixCommand(options = {}) {
 
   if (ghAvailable) {
     try {
-      const result = execFileSync('gh', [
+      const result = execFileSafe('gh', [
         'pr', 'create',
         '--title', prTitle,
         '--body', prBody,
@@ -339,7 +344,7 @@ export function applyInlineAnnotation(filePath, lineNum, fix) {
   return true;
 }
 
-function buildPRBody(applied, failed, reportPath) {
+function buildPRBody(applied, failed, _reportPath) {
   const rows = applied.map(f =>
     `| ${f.severity} | ${f.title} | \`${f.file}${f.line ? `:${f.line}` : ''}\` | ${f.deepAnalysis.fix?.slice(0, 80) ?? ''} |`
   ).join('\n');
@@ -377,7 +382,7 @@ function findLastReport(rootPath) {
 
 function isGitRepo(rootPath) {
   try {
-    execFileSync('git', ['rev-parse', '--git-dir'], { cwd: rootPath, stdio: 'pipe' });
+    execFileSafe('git', ['rev-parse', '--git-dir'], { cwd: rootPath, stdio: 'pipe' });
     return true;
   } catch {
     return false;
@@ -386,7 +391,7 @@ function isGitRepo(rootPath) {
 
 function getCurrentBranch(rootPath) {
   try {
-    return execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: rootPath, encoding: 'utf-8', stdio: 'pipe' }).trim();
+    return execFileSafe('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: rootPath, encoding: 'utf-8', stdio: 'pipe' }).trim();
   } catch {
     return 'main';
   }
@@ -394,7 +399,7 @@ function getCurrentBranch(rootPath) {
 
 function isCommandAvailable(cmd) {
   try {
-    execFileSync(cmd, ['--version'], { stdio: 'pipe' });
+    execFileSafe(cmd, ['--version'], { stdio: 'pipe' });
     return true;
   } catch {
     return false;

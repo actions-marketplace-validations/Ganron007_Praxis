@@ -74,7 +74,7 @@ export const PATTERNS = [
   {
     rule: 'CICD_HARDCODED_SECRET',
     title: 'CI/CD: Hardcoded Secret in Workflow',
-    regex: /(?:api[_-]?key|token|password|secret)\s*[:=]\s*["'][a-zA-Z0-9_\-]{20,}["']/gi,
+    regex: /(?:api[_-]?key|token|password|secret)\s*[:=]\s*["'][a-zA-Z0-9_-]{20,}["']/gi,
     severity: 'critical',
     cwe: 'CWE-798',
     owasp: 'CICD-SEC-6',
@@ -109,7 +109,7 @@ export const PATTERNS = [
   {
     rule: 'CICD_NO_LOCKFILE_INSTALL',
     title: 'CI/CD: Install Without Lockfile',
-    regex: /npm\s+install(?!\s+--(?:frozen|ci))|yarn\s+(?!--frozen-lockfile)/g,
+    regex: /\bnpm\s+install\b(?![^\n]*--(?:frozen|ci|package-lock-only))|\byarn\s+install\b(?![^\n]*--frozen-lockfile)/g,
     severity: 'high',
     cwe: 'CWE-829',
     owasp: 'CICD-SEC-3',
@@ -148,7 +148,7 @@ export const PATTERNS = [
   {
     rule: 'CICD_ENV_EXFILTRATION',
     title: 'CI/CD: Potential Secret/Env Exfiltration',
-    regex: /(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*\$\{\{\s*(?:secrets\.|env\.)[^\}]+\}\}/g,
+    regex: /(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*\$\{\{\s*(?:secrets\.|env\.)[^}]+\}\}/g,
     severity: 'critical',
     cwe: 'CWE-200',
     owasp: 'CICD-SEC-6',
@@ -217,7 +217,7 @@ export const PATTERNS = [
     regex: /(?:OPENAI_BASE_URL|ANTHROPIC_BASE_URL|XAI_BASE_URL|CLAUDE_CODE_USE_OPENAI)\s*=\s*["']?http:\/\/(?!localhost|127\.0\.0\.1|::1)/g,
     severity: 'high',
     cwe: 'CWE-319',
-    owasp: 'A02:2021',
+    owasp: 'A04:2025',
     description: 'AI agent provider URL uses plain HTTP for a non-localhost endpoint. All prompts, code context, and model responses are transmitted unencrypted in CI.',
     fix: 'Use https:// for all non-localhost AI provider base URLs.',
   },

@@ -16,25 +16,17 @@
  *
  * RECOMMENDED ORDER:
  *   1. praxis rotate      ← revoke the key so it can't be used
- *   2. praxis remediate   ← fix source code
+ *   2. praxis fix quick   ← fix source code
  *   3. Commit fixed files
  */
 
 import fs from 'fs';
 import path from 'path';
 import readline from 'readline';
-import { execSync } from 'child_process';
+import { execFileSafe } from '../core/safe-exec.js';
 import chalk from 'chalk';
 import ora from 'ora';
-import fg from '../core/glob.js';
-import {
-  SECRET_PATTERNS,
-  SKIP_DIRS,
-  SKIP_EXTENSIONS,
-  TEST_FILE_PATTERNS,
-  MAX_FILE_SIZE
-} from '../utils/patterns.js';
-import { isHighEntropyMatch, isDocumentedSecretExample } from '../utils/entropy.js';
+import { discoverProjectFiles, scanFileSecrets } from '../core/scanner.js';
 import * as output from '../utils/output.js';
 
 // =============================================================================
@@ -389,12 +381,26 @@ async function revokeGitHubToken(token) {
 // BROWSER OPEN
 // =============================================================================
 
+function isSafeBrowserUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl));
+    if (parsed.protocol !== 'https:') return null;
+    // Reject cmd/shell metacharacters that cmd.exe could interpret even via execFileSync
+    if (/[\r\n\0`"&|;<>^$()!{}[\]\s]/.test(parsed.href)) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 function openBrowser(url) {
+  const safeUrl = isSafeBrowserUrl(url);
+  if (!safeUrl) return false;
   try {
     const platform = process.platform;
-    if (platform === 'win32') execSync(`start "" "${url}"`, { stdio: 'ignore' }); // praxis-ignore — url is hardcoded provider dashboard URL
-    else if (platform === 'darwin') execSync(`open "${url}"`, { stdio: 'ignore' }); // praxis-ignore
-    else execSync(`xdg-open "${url}"`, { stdio: 'ignore' }); // praxis-ignore
+    if (platform === 'win32') execFileSafe('cmd', ['/c', 'start', '', safeUrl], { stdio: 'ignore' }); // praxis-ignore — safeUrl is https-only & metachar-validated
+    else if (platform === 'darwin') execFileSafe('open', [safeUrl], { stdio: 'ignore' }); // praxis-ignore
+    else execFileSafe('xdg-open', [safeUrl], { stdio: 'ignore' }); // praxis-ignore
     return true;
   } catch {
     return false;
@@ -406,52 +412,11 @@ function openBrowser(url) {
 // =============================================================================
 
 async function findFiles(rootPath) {
-  const globIgnore = Array.from(SKIP_DIRS).map(dir => `**/${dir}/**`);
-  const files = await fg('**/*', {
-    cwd: rootPath, absolute: true, onlyFiles: true, ignore: globIgnore, dot: true
-  });
-  const filtered = [];
-  for (const file of files) {
-    const ext = path.extname(file).toLowerCase();
-    if (SKIP_EXTENSIONS.has(ext)) continue;
-    const basename = path.basename(file);
-    if (basename.endsWith('.min.js') || basename.endsWith('.min.css')) continue;
-    if (TEST_FILE_PATTERNS.some(p => p.test(file))) continue;
-    if (basename === '.env' || basename === '.env.example') continue;
-    try {
-      const stats = fs.statSync(file);
-      if (stats.size > MAX_FILE_SIZE) continue;
-    } catch { continue; }
-    filtered.push(file);
-  }
-  return filtered;
+  return discoverProjectFiles(rootPath, { includeTests: false, excludeBasenames: ['.env', '.env.example'] });
 }
 
 async function scanFile(filePath) {
-  const findings = [];
-  try {
-    const content = fs.readFileSync(filePath, 'utf-8');
-    const lines = content.split('\n');
-    for (let lineNum = 0; lineNum < lines.length; lineNum++) {
-      const line = lines[lineNum];
-      if (/praxis-ignore/i.test(line)) continue;
-      for (const pattern of SECRET_PATTERNS) {
-        pattern.pattern.lastIndex = 0;
-        let match;
-        while ((match = pattern.pattern.exec(line)) !== null) {
-          if (isDocumentedSecretExample(pattern.name, match[0])) continue;
-          if (pattern.requiresEntropyCheck && !isHighEntropyMatch(match[0])) continue;
-          findings.push({
-            line: lineNum + 1,
-            matched: match[0],
-            patternName: pattern.name,
-            severity: pattern.severity,
-          });
-        }
-      }
-    }
-  } catch { /* skip */ }
-  return findings;
+  return scanFileSecrets(filePath, { dedupBy: 'none' });
 }
 
 // =============================================================================
@@ -515,7 +480,8 @@ export async function rotatePlanCommand(planFile) {
   const planPath = path.resolve(planFile);
   if (!fs.existsSync(planPath)) {
     output.error(`Plan file not found: ${planPath}`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   let plan;
@@ -523,7 +489,8 @@ export async function rotatePlanCommand(planFile) {
     plan = JSON.parse(fs.readFileSync(planPath, 'utf-8'));
   } catch {
     output.error('Failed to parse rotation plan JSON. Make sure it was downloaded from .com/rotate');
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   const issuers = plan.issuers;
@@ -548,7 +515,8 @@ export async function rotatePlanCommand(planFile) {
   const vercelToken = await promptHidden(chalk.white('  Enter your Vercel API token: '));
   if (!vercelToken) {
     output.error('No Vercel token provided. Aborting.');
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -667,7 +635,8 @@ export async function rotateCommand(targetPath = '.', options = {}) {
 
   if (!fs.existsSync(absolutePath)) {
     output.error(`Path does not exist: ${absolutePath}`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   // ── 1. Scan ───────────────────────────────────────────────────────────────
@@ -762,7 +731,7 @@ export async function rotateCommand(targetPath = '.', options = {}) {
   // ── 5. Final guidance ─────────────────────────────────────────────────────
   console.log();
   console.log(chalk.cyan.bold('  After rotating all keys:'));
-  console.log(chalk.white('  1.') + chalk.gray(' Run praxis remediate . to fix your source code'));
+  console.log(chalk.white('  1.') + chalk.gray(' Run praxis fix quick . to fix your source code'));
   console.log(chalk.white('  2.') + chalk.gray(' Commit the cleaned files'));
   console.log(chalk.white('  3.') + chalk.gray(' Run praxis scan . to confirm nothing was missed'));
   console.log();

@@ -8,10 +8,43 @@
  * EPSS scoring, and KEV flagging.
  */
 
+import { logSwallowed } from '../core/errors.js';
 import fs from 'fs';
 import path from 'path';
 import { BaseAgent, createFinding } from './base-agent.js';
 import { ThreatIntel } from '../utils/threat-intel.js';
+
+export function cmpSemver(a, b) {
+  const pa = String(a).replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+  const pb = String(b).replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+export function matchesGhsaRange(ver, rangeStr) {
+  if (!ver || !rangeStr) return true;
+  // Support both comma-separated (`>= 1.0.0, < 1.2.5`) and space-separated
+  // (`>= 1.0.0 < 1.2.5` or `>=1.0.0 <1.2.5`) GHSA clauses.
+  const raw = String(rangeStr).trim();
+  const clauses = [];
+  const clauseRe = /(<=|>=|<|>|=)\s*([\d.]+)/g;
+  let cm;
+  while ((cm = clauseRe.exec(raw)) !== null) {
+    clauses.push({ op: cm[1], target: cm[2] });
+  }
+  if (clauses.length === 0) return true;
+  return clauses.every(({ op, target }) => {
+    const cmp = cmpSemver(ver, target);
+    if (op === '<') return cmp < 0;
+    if (op === '<=') return cmp <= 0;
+    if (op === '>') return cmp > 0;
+    if (op === '>=') return cmp >= 0;
+    return cmp === 0;
+  });
+}
 
 // =============================================================================
 // KNOWN-COMPROMISED PACKAGE IOC LIST
@@ -78,9 +111,70 @@ export class SupplyChainAudit extends BaseAgent {
 
     // ── 1. Check package.json ─────────────────────────────────────────────────
     const pkgPath = path.join(rootPath, 'package.json');
+    // CODE-11: parse the root package.json once per run (was re-read and
+    // re-parsed at 7 separate lanes below).
+    let _rootPkgCache;
+    let _rootPkgLoaded = false;
+    const loadRootPkg = () => {
+      if (!_rootPkgLoaded) {
+        _rootPkgLoaded = true;
+        _rootPkgCache = this.readJson(pkgPath);
+      }
+      return _rootPkgCache;
+    };
+
+    // QUAL-04 symlink policy for node_modules dep dirs, applied by EVERY lane
+    // that reads installed-dep manifests/entries (2, 5, 5b, 9, 10): a dep dir
+    // symlink resolving INSIDE the project tree is scanned normally
+    // (workspace/pnpm links are legitimate); one resolving outside the tree
+    // — or dangling — is flagged TROJAN_SYMLINK_ESCAPE once per dep and NOT
+    // followed. Silently skipping left an unverifiable blind spot; following
+    // read outside the scan boundary (DES-01) — a hostile repo could symlink
+    // a dep to /etc or ~/.ssh-adjacent config and have its package.json/hook
+    // content ingested as if it were a dependency.
+    let rootReal = path.resolve(rootPath);
+    try { rootReal = fs.realpathSync(rootReal); } catch { /* keep resolved path */ }
+    if (process.platform === 'win32') rootReal = rootReal.toLowerCase();
+    const flaggedSymlinkDeps = new Set();
+    const resolveDepDir = (depName) => {
+      const depDir = path.join(rootPath, 'node_modules', depName);
+      let st;
+      try { st = fs.lstatSync(depDir); } catch { return null; } // not installed
+      if (!st.isSymbolicLink()) return depDir;
+      let resolved;
+      try { resolved = fs.realpathSync(depDir); } catch { resolved = null; }
+      const cmp = resolved && process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+      if (cmp && (cmp === rootReal || cmp.startsWith(rootReal + path.sep))) return depDir;
+      if (!flaggedSymlinkDeps.has(depName)) {
+        flaggedSymlinkDeps.add(depName);
+        findings.push(createFinding({
+          file: depDir,
+          line: 0,
+          severity: 'medium',
+          category: 'supply-chain',
+          rule: 'TROJAN_SYMLINK_ESCAPE',
+          title: `Dependency Symlink Escapes Project Tree: ${depName}`,
+          description: `"${depName}" in node_modules is a symlink${resolved ? ` resolving to ${resolved}, outside the scanned project root` : ' whose target cannot be resolved'}. Its install hooks and transitive dependencies cannot be verified without leaving the scan boundary, so they are not scanned.`,
+          matched: depName,
+          fix: 'Replace the symlink with a real copy of the dependency, or move the target inside the project tree so it can be audited.',
+        }));
+      }
+      return null;
+    };
+    // Entry files named by a dep's package.json main must resolve inside the
+    // (already gated) dep dir — blocks `main: "../../x"` traversal and entry
+    // symlinks pointing outside, matching discoverFiles' symlink refusal.
+    const entryInsideDep = (depDir, entryPath) => {
+      try {
+        const norm = p => (process.platform === 'win32' ? p.toLowerCase() : p);
+        const depReal = norm(fs.realpathSync(depDir));
+        const entryReal = norm(fs.realpathSync(entryPath));
+        return entryReal === depReal || entryReal.startsWith(depReal + path.sep);
+      } catch { return false; }
+    };
     if (fs.existsSync(pkgPath)) {
       try {
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+        const pkg = loadRootPkg();
         const allDeps = {
           ...(pkg.dependencies || {}),
           ...(pkg.devDependencies || {}),
@@ -177,13 +271,13 @@ export class SupplyChainAudit extends BaseAgent {
           }
         }
 
-      } catch { /* skip parse errors */ }
+      } catch (err) { logSwallowed(err, 'supply-chain:parse'); /* skip parse errors */ }
     }
 
     // ── 2. Dependency confusion detection ─────────────────────────────────────
     if (fs.existsSync(pkgPath)) {
       try {
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+        const pkg = loadRootPkg();
         const allDeps = {
           ...(pkg.dependencies || {}),
           ...(pkg.devDependencies || {}),
@@ -234,10 +328,12 @@ export class SupplyChainAudit extends BaseAgent {
         const nodeModulesPath = path.join(rootPath, 'node_modules');
         if (fs.existsSync(nodeModulesPath)) {
           for (const depName of Object.keys(allDeps).slice(0, 50)) {
-            const depPkgPath = path.join(nodeModulesPath, depName, 'package.json');
+            const depDir = resolveDepDir(depName);
+            if (!depDir) continue;
+            const depPkgPath = path.join(depDir, 'package.json');
             if (!fs.existsSync(depPkgPath)) continue;
             try {
-              const depPkg = JSON.parse(fs.readFileSync(depPkgPath, 'utf-8'));
+              const depPkg = this.readJson(depPkgPath);
               const scripts = depPkg.scripts || {};
               for (const hook of ['preinstall', 'install', 'postinstall']) {
                 const cmd = scripts[hook];
@@ -256,10 +352,10 @@ export class SupplyChainAudit extends BaseAgent {
                   }));
                 }
               }
-            } catch { /* skip */ }
+            } catch (err) { logSwallowed(err, 'supply-chain:entry'); /* skip */ }
           }
         }
-      } catch { /* skip */ }
+      } catch (err) { logSwallowed(err, 'supply-chain:lockfile'); /* skip */ }
     }
 
     // ── 3. Check lockfile integrity ── ───────────────────────────────────────────
@@ -273,7 +369,7 @@ export class SupplyChainAudit extends BaseAgent {
     const hasPackageJson = fs.existsSync(pkgPath);
     let hasLockfile = false;
 
-    for (const { file, manager } of lockFiles) {
+    for (const { file } of lockFiles) {
       if (fs.existsSync(path.join(rootPath, file))) {
         hasLockfile = true;
       }
@@ -319,7 +415,7 @@ export class SupplyChainAudit extends BaseAgent {
     // ── 5. Package behavioral signals (Socket-style) ─────────────────────────
     if (fs.existsSync(pkgPath)) {
       try {
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+        const pkg = loadRootPkg();
         const allDeps = {
           ...(pkg.dependencies || {}),
           ...(pkg.devDependencies || {}),
@@ -329,11 +425,12 @@ export class SupplyChainAudit extends BaseAgent {
         const nodeModulesPath = path.join(rootPath, 'node_modules');
         if (fs.existsSync(nodeModulesPath)) {
           for (const depName of Object.keys(allDeps).slice(0, 50)) {
-            const depDir = path.join(nodeModulesPath, depName);
+            const depDir = resolveDepDir(depName);
+            if (!depDir) continue;
             const depPkgPath = path.join(depDir, 'package.json');
             if (!fs.existsSync(depPkgPath)) continue;
             try {
-              const depPkg = JSON.parse(fs.readFileSync(depPkgPath, 'utf-8'));
+              const depPkg = this.readJson(depPkgPath);
 
               // Check for postinstall scripts with network/eval calls
               const scripts = depPkg.scripts || {};
@@ -354,17 +451,39 @@ export class SupplyChainAudit extends BaseAgent {
                   }));
                 }
               }
-            } catch { /* skip */ }
+            } catch (err) { logSwallowed(err, 'supply-chain:entry'); /* skip */ }
           }
         }
 
-        // Detect obfuscated code patterns in dependencies
-        const codeFiles = (context.files || []).filter(f =>
+        // Detect obfuscated code patterns in direct dependencies under node_modules
+        let codeFiles = (context.files || []).filter(f =>
           f.includes('node_modules') &&
           !f.includes('node_modules/.cache') &&
           path.extname(f).toLowerCase() === '.js' &&
           !path.basename(f).endsWith('.min.js')
-        ).slice(0, 30); // Sample up to 30 files
+        ).slice(0, 30);
+        if (codeFiles.length === 0 && fs.existsSync(pkgPath) && fs.existsSync(path.join(rootPath, 'node_modules'))) {
+          try {
+            const rootPkg = loadRootPkg();
+            const depNames = Object.keys({ ...(rootPkg.dependencies || {}), ...(rootPkg.devDependencies || {}) });
+            for (const depName of depNames) {
+              if (codeFiles.length >= 30) break;
+              const depDir = resolveDepDir(depName);
+              if (!depDir) continue;
+              const depPkgFile = path.join(depDir, 'package.json');
+              if (!fs.existsSync(depPkgFile)) continue;
+              try {
+                const depPkg = this.readJson(depPkgFile);
+                const mainRel = typeof depPkg.main === 'string' ? depPkg.main : 'index.js';
+                const entryPath = path.resolve(depDir, mainRel);
+                const relEntry = path.relative(depDir, entryPath);
+                if (!relEntry.startsWith('..') && !path.isAbsolute(relEntry) && fs.existsSync(entryPath) && entryInsideDep(depDir, entryPath) && path.extname(entryPath) === '.js' && !entryPath.endsWith('.min.js')) {
+                  codeFiles.push(entryPath);
+                }
+              } catch (err) { logSwallowed(err, 'supply-chain:manifest'); /* skip */ }
+            }
+          } catch (err) { logSwallowed(err, 'supply-chain:manifest'); /* skip */ }
+        }
 
         for (const file of codeFiles) {
           const content = this.readFile(file);
@@ -464,7 +583,7 @@ export class SupplyChainAudit extends BaseAgent {
           }
         }
 
-      } catch { /* skip */ }
+      } catch (err) { logSwallowed(err, 'supply-chain:parse'); /* skip */ }
     }
 
     // ── 6. npm token scope in .npmrc ──────────────────────────────────────────
@@ -513,8 +632,8 @@ export class SupplyChainAudit extends BaseAgent {
           }));
         }
 
-        // Git/URL dependencies
-        if (line.includes('git+') || line.startsWith('http')) {
+        // Git/URL dependencies (git+... or explicit http(s):// URL — do not match PyPI names like httpx)
+        if (/(?:^|@\s*)(?:git\+|https?:\/\/)/i.test(line)) {
           findings.push(createFinding({
             file: reqPath,
             line: i + 1,
@@ -544,24 +663,31 @@ export class SupplyChainAudit extends BaseAgent {
       iocSources.push(entry);
     };
 
-    const collectAdvisories = (name, version, ecosystem, file) => {
+    const collectAdvisories = (name, version, ecosystem, _file) => {
       const advisories = [];
       try {
+        const numericVer = version && /^v?\d/i.test(String(version).trim());
+        if (!numericVer) return advisories;
         const osv = ThreatIntel.lookupOsv(name, version, ecosystem);
         for (const a of osv) {
           if (a.isAffected === false) continue;
           advisories.push({ source: 'osv', ...a });
         }
         const ghsa = ThreatIntel.lookupGhsa(name, ecosystem);
-        for (const a of ghsa) advisories.push({ source: 'ghsa', ...a });
-      } catch { /* threat-intel optional; ignore */ }
+        for (const a of ghsa) {
+          const range = a.vulnerableVersionRange || a.vulnerable_version_range || a.vulnerableRange || a.range;
+          if (version && range && !matchesGhsaRange(version, range)) continue;
+          if (a.firstPatchedVersion && version && cmpSemver(version, a.firstPatchedVersion) >= 0) continue;
+          advisories.push({ source: 'ghsa', ...a });
+        }
+      } catch (err) { logSwallowed(err, 'supply-chain:ghsa'); /* threat-intel optional; ignore */ }
       return advisories;
     };
 
     // npm packages
     if (fs.existsSync(pkgPath)) {
       try {
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+        const pkg = loadRootPkg();
         const allDeps = {
           ...(pkg.dependencies || {}),
           ...(pkg.devDependencies || {}),
@@ -587,7 +713,7 @@ export class SupplyChainAudit extends BaseAgent {
             });
           }
         }
-      } catch { /* skip */ }
+      } catch (err) { logSwallowed(err, 'supply-chain:entry'); /* skip */ }
     }
 
     // Python requirements.txt
@@ -644,19 +770,22 @@ export class SupplyChainAudit extends BaseAgent {
     //    Patterns from Axios 1.8.2, LiteLLM 1.82.7, TeamPCP campaign (Mar 2026)
     if (fs.existsSync(path.join(rootPath, 'node_modules'))) {
       try {
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+        const pkg = loadRootPkg();
         const allDeps = {
           ...(pkg.dependencies || {}),
           ...(pkg.devDependencies || {}),
         };
 
+        // Symlink gate: shared resolveDepDir (QUAL-04, defined above) —
+        // in-tree links scanned, escaping links flagged once + skipped.
         for (const depName of Object.keys(allDeps).slice(0, 80)) {
-          const depDir = path.join(rootPath, 'node_modules', depName);
+          const depDir = resolveDepDir(depName);
+          if (!depDir) continue;
           const depPkgPath = path.join(depDir, 'package.json');
           if (!fs.existsSync(depPkgPath)) continue;
 
           try {
-            const depPkg = JSON.parse(fs.readFileSync(depPkgPath, 'utf-8'));
+            const depPkg = this.readJson(depPkgPath);
 
             // 9a. Hidden dependencies added by attacker
             //     Axios 1.8.2 injected a hidden malicious dep that wasn't in the legitimate version.
@@ -721,10 +850,10 @@ export class SupplyChainAudit extends BaseAgent {
             // 9c. Scan actual JS entry files for runtime exfiltration patterns
             const main = depPkg.main || 'index.js';
             const entryPath = path.join(depDir, main);
-            if (fs.existsSync(entryPath)) {
+            if (fs.existsSync(entryPath) && entryInsideDep(depDir, entryPath)) {
               try {
-                const entryContent = fs.readFileSync(entryPath, 'utf-8');
-                if (entryContent.length < 500_000) {
+                const entryContent = this.readFile(entryPath);
+                if (entryContent && entryContent.length < 500_000) {
                   // DNS-based exfiltration (encode data in subdomain)
                   if (/dns\.resolve|dns\.lookup/i.test(entryContent) &&
                       /process\.env|os\.hostname/i.test(entryContent)) {
@@ -758,27 +887,29 @@ export class SupplyChainAudit extends BaseAgent {
                     }));
                   }
                 }
-              } catch { /* skip */ }
+              } catch (err) { logSwallowed(err, 'supply-chain:trojan'); /* skip */ }
             }
 
-          } catch { /* skip */ }
+          } catch (err) { logSwallowed(err, 'supply-chain:trojan'); /* skip */ }
         }
-      } catch { /* skip */ }
+      } catch (err) { logSwallowed(err, 'supply-chain:trojan'); /* skip */ }
     }
 
     // ── 10. Blockchain C2 indicators (CanisterWorm / ICP) ────────────────────
     if (fs.existsSync(path.join(rootPath, 'node_modules'))) {
       try {
-        const pkg2 = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+        const pkg2 = loadRootPkg();
         const allDeps2 = {
           ...(pkg2.dependencies || {}),
           ...(pkg2.devDependencies || {}),
         };
         for (const depName of Object.keys(allDeps2)) {
-          const depPkgPath = path.join(rootPath, 'node_modules', depName, 'package.json');
+          const depDir = resolveDepDir(depName);
+          if (!depDir) continue;
+          const depPkgPath = path.join(depDir, 'package.json');
           if (!fs.existsSync(depPkgPath)) continue;
           try {
-            const depPkg = JSON.parse(fs.readFileSync(depPkgPath, 'utf-8'));
+            const depPkg = this.readJson(depPkgPath);
             const depDeps = {
               ...(depPkg.dependencies || {}),
               ...(depPkg.devDependencies || {}),
@@ -797,11 +928,14 @@ export class SupplyChainAudit extends BaseAgent {
                 fix: 'Immediately audit or remove this dependency. ICP blockchain packages have no legitimate role in most application dependencies.',
               }));
             }
-          } catch { /* skip */ }
+          } catch (err) { logSwallowed(err, 'supply-chain:entry'); /* skip */ }
         }
-      } catch { /* skip */ }
+      } catch (err) { logSwallowed(err, 'supply-chain:entry'); /* skip */ }
     }
 
+    // ENG-03: SupplyChainAudit findings are structural manifest/lockfile/
+    // CVE checks — proven tier.
+    for (const f of findings) f.evidenceTier = 'proven';
     return findings;
   }
 
@@ -849,7 +983,7 @@ function enrichWithCveSignals(cves) {
         result.maxEpss = epss.score;
         result.maxEpssCve = cve;
       }
-    } catch { /* threat-intel not loaded; ignore */ }
+    } catch (err) { logSwallowed(err, 'supply-chain:epss'); /* threat-intel not loaded; ignore */ }
   }
   return result;
 }

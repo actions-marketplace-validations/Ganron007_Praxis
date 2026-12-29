@@ -13,6 +13,8 @@
 
 import fs from 'fs';
 import path from 'path';
+import { randomUUID } from 'crypto';
+import { toolVersion } from '../core/version.js';
 import fg from '../core/glob.js';
 
 // Agent config files to discover (from AgentConfigScanner)
@@ -182,7 +184,7 @@ export class ABOMGenerator {
       version: 1,
       metadata: {
         timestamp: new Date().toISOString(),
-        tools: [{ vendor: 'praxis', name: 'praxis-abom', version: '6.1.0' }],
+        tools: [{ vendor: 'praxis', name: 'praxis-abom', version: toolVersion() }],
         component: this._getProjectMeta(rootPath),
         lifecycles: [{ phase: 'build' }],
       },
@@ -215,10 +217,7 @@ export class ABOMGenerator {
   }
 
   _uuid() {
-    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
-      const r = Math.random() * 16 | 0;
-      return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
-    });
+    return randomUUID();
   }
 }
 

@@ -20,6 +20,14 @@ interface ScanReport {
   totalFindings: number;
   findings: Finding[];
   categories: Record<string, { label: string; findingCount: number }>;
+  scanComplete?: boolean;
+  scanErrors?: Array<{ agent?: string; message?: string }>;
+}
+
+function incompleteSuffix(report: ScanReport): string {
+  if (report.scanComplete !== false) return '';
+  const errs = (report.scanErrors || []).length;
+  return ` (incomplete scan${errs ? `: ${errs} agent error(s)` : ''} — results may be partial)`;
 }
 
 const diagnosticCollection = vscode.languages.createDiagnosticCollection('praxis');
@@ -52,12 +60,24 @@ export function activate(context: vscode.ExtensionContext) {
     statusBarItem,
   );
 
-  // Auto-scan on save
+  // Auto-scan on save (debounced per file — save storms must not queue a
+  // full workspace scan per keystroke-save)
+  const saveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const scheduleSaveScan = (uri: vscode.Uri) => {
+    const key = uri.toString();
+    const existing = saveTimers.get(key);
+    if (existing) clearTimeout(existing);
+    saveTimers.set(key, setTimeout(() => {
+      saveTimers.delete(key);
+      void scanFile(uri);
+    }, 800));
+  };
   context.subscriptions.push(
+    { dispose: () => { for (const t of saveTimers.values()) clearTimeout(t); saveTimers.clear(); } },
     vscode.workspace.onDidSaveTextDocument((doc) => {
       const config = vscode.workspace.getConfiguration('praxis');
       if (config.get('autoScanOnSave')) {
-        scanFile(doc.uri);
+        scheduleSaveScan(doc.uri);
       }
     })
   );
@@ -100,7 +120,7 @@ async function scanWorkspace() {
     applyDiagnostics(report, workspacePath);
     updateStatusBar(report);
 
-    const msg = `Praxis: ${report.grade} (${report.score}/100) — ${report.totalFindings} findings`;
+    const msg = `Praxis: ${report.grade} (${report.score}/100) — ${report.totalFindings} findings${incompleteSuffix(report)}`;
     if (report.score >= 80) {
       vscode.window.showInformationMessage(msg);
     } else if (report.score >= 60) {
@@ -143,19 +163,43 @@ async function scanFile(uri: vscode.Uri) {
     // Reading only the first line that starts with `{` yielded the string "{"
     // and JSON.parse always threw, which surfaced as "Praxis scan failed".
     const report: ScanReport = JSON.parse(stdout);
+    if (report.scanComplete === false) {
+      const errs = (report.scanErrors || []).length;
+      vscode.window.showWarningMessage(`Praxis: file scan incomplete${errs ? ` (${errs} agent error(s))` : ''} — diagnostics may be stale.`);
+    }
+    const minSeverity = config.get<string>('severity') || 'medium';
+    const minLevel = severityOrder[minSeverity] ?? 2;
+    const isWin = path.sep === '\\';
+    const norm = (p: string) => {
+      const n = path.normalize(p);
+      return isWin ? n.toLowerCase() : n;
+    };
+    const normTarget = norm(path.resolve(filePath));
+    const normRel = norm(path.relative(workspacePath, filePath));
+
     const fileFindings = report.findings.filter(f => {
+      if ((severityOrder[f.severity] ?? 3) > minLevel) return false;
       const absPath = path.resolve(workspacePath, f.file);
-      return absPath === filePath || f.file === path.relative(workspacePath, filePath);
+      return norm(absPath) === normTarget || norm(f.file) === normRel;
     });
 
-    if (fileFindings.length > 0) {
+    if (fileFindings.length > 0 && config.get<boolean>('showInlineHints') !== false) {
       const diagnostics = fileFindings.map(f => createDiagnostic(f));
       diagnosticCollection.set(uri, diagnostics);
     } else {
       diagnosticCollection.delete(uri);
     }
-  } catch {
-    // Silently fail for individual file scans
+    if (statusBarItem.text === '$(warning) Praxis: file scan error') {
+      if (lastReport) {
+        updateStatusBar(lastReport);
+      } else {
+        statusBarItem.text = '$(shield) Praxis';
+      }
+    }
+  } catch (err: any) {
+    const msg = err instanceof Error ? err.message : String(err);
+    statusBarItem.text = '$(warning) Praxis: file scan error';
+    vscode.window?.showWarningMessage?.(`Praxis file scan failed: ${msg}`);
   }
 }
 
@@ -163,6 +207,7 @@ function applyDiagnostics(report: ScanReport, workspacePath: string) {
   diagnosticCollection.clear();
 
   const config = vscode.workspace.getConfiguration('praxis');
+  if (config.get<boolean>('showInlineHints') === false) return;
   const minSeverity = config.get<string>('severity') || 'medium';
   const minLevel = severityOrder[minSeverity] ?? 2;
 
@@ -261,20 +306,30 @@ class PraxisCodeActionProvider implements vscode.CodeActionProvider {
       if (diagnostic.source !== 'Praxis') continue;
       if (!diagnostic.range.intersection(range)) continue;
 
-      // Suppress action
-      const suppress = new vscode.CodeAction(`Praxis: Ignore ${diagnostic.code}`, vscode.CodeActionKind.QuickFix);
-      suppress.diagnostics = [diagnostic];
-      suppress.edit = new vscode.WorkspaceEdit();
-      const line = document.lineAt(diagnostic.range.start.line);
-      suppress.edit.insert(document.uri, line.range.end, ' // praxis-ignore');
-      actions.push(suppress);
+      const lineNum = diagnostic.range.start.line;
+      if (lineNum < 0 || lineNum >= document.lineCount) continue;
+      const line = document.lineAt(lineNum);
+      if (/praxis-ignore/i.test(line.text)) continue;
 
-      // Fix suggestion from related info
-      if (diagnostic.relatedInformation?.[0]) {
-        const fixAction = new vscode.CodeAction(`Praxis: ${diagnostic.relatedInformation[0].message}`, vscode.CodeActionKind.QuickFix);
-        fixAction.diagnostics = [diagnostic];
-        fixAction.isPreferred = true;
-        actions.push(fixAction);
+      // Suppress action with language-appropriate inline comment syntax (allowlisted)
+      const langId = document.languageId;
+      const slashLangs = new Set(['javascript', 'javascriptreact', 'typescript', 'typescriptreact', 'java', 'c', 'cpp', 'csharp', 'go', 'rust', 'swift', 'kotlin', 'php', 'scala', 'dart']);
+      const hashLangs = new Set(['python', 'yaml', 'toml', 'shellscript', 'ruby', 'dockerfile', 'makefile', 'ini', 'dotenv', 'properties', 'perl', 'r', 'elixir', 'powershell']);
+      const dashLangs = new Set(['sql', 'lua', 'haskell']);
+      const htmlLangs = new Set(['html', 'xml', 'markdown', 'svg']);
+
+      let comment = '';
+      if (slashLangs.has(langId)) comment = ' // praxis-ignore';
+      else if (hashLangs.has(langId)) comment = ' # praxis-ignore';
+      else if (dashLangs.has(langId)) comment = ' -- praxis-ignore';
+      else if (htmlLangs.has(langId)) comment = ' <!-- praxis-ignore -->';
+
+      if (comment) {
+        const suppress = new vscode.CodeAction(`Praxis: Ignore ${diagnostic.code}`, vscode.CodeActionKind.QuickFix);
+        suppress.diagnostics = [diagnostic];
+        suppress.edit = new vscode.WorkspaceEdit();
+        suppress.edit.insert(document.uri, line.range.end, comment);
+        actions.push(suppress);
       }
     }
 

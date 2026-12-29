@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import writeFileAtomic from 'write-file-atomic';
 import { createHash } from 'crypto';
-import { resolveProjectFile } from './fs.js';
+import { resolveProjectFile, isUnsafeWindowsPath } from './fs.js';
 
 const NEVER_EDIT = [
   /(^|\/)\.env(\.|$)/i,
@@ -20,21 +20,37 @@ const SAFE_NEW_FILES = [
   /(^|\/)\.gitignore$/i,
 ];
 
+// Repository-execution files may only be edited when they are the explicit
+// finding target, never as an unprompted companion chosen by an LLM plan.
+const SENSITIVE_EXEC_PATHS = [
+  /(^|\/)\.github\/workflows\//i,
+  /(^|\/)package\.json$/i,
+  /(^|\/)\.yarnrc(?:\..*)?$/i,
+  /(^|\/)\.npmrc$/i,
+  /(^|\/)Makefile$/i,
+  /(^|\/)Dockerfile(?:\..*)?$/i,
+];
+
+function isSensitiveExecPath(relative) {
+  return SENSITIVE_EXEC_PATHS.some(pattern => pattern.test(relative));
+}
+
 export function isProtectedFixPath(relative) {
   const rel = relative.replace(/\\/g, '/');
-  return /(^|\/)(\.git|\.praxis|node_modules|dist|build)(\/|$)/i.test(rel) ||
+  return isUnsafeWindowsPath(rel) ||
+    /(^|\/)(\.git|\.praxis|node_modules|dist|build)(\/|$)/i.test(rel) ||
     (!SAFE_NEW_FILES.some(pattern => pattern.test(rel)) && NEVER_EDIT.some(pattern => pattern.test(rel)));
 }
 
-export function validatePlan(root, plan) {
+export function validatePlan(root, plan, options = {}) {
   try {
-    return validateFiles(root, plan);
+    return validateFiles(root, plan, options);
   } catch (err) {
     return { ok: false, reason: err.message };
   }
 }
 
-function validateFiles(root, plan) {
+function validateFiles(root, plan, options = {}) {
   if (!plan || !Array.isArray(plan.files) || plan.files.length === 0) {
     return { ok: false, reason: 'no files in plan' };
   }
@@ -48,10 +64,15 @@ function validateFiles(root, plan) {
     if (paths.has(key)) return { ok: false, reason: `duplicate file: ${f.path}` };
     paths.add(key);
     const rel       = path.relative(fs.realpathSync(root), abs).replace(/\\/g, '/');
+    const targetRel = String(options.targetFile || '').replace(/\\/g, '/').replace(/^\.\//, '');
+    const comparableRel = process.platform === 'win32' ? rel.toLowerCase() : rel;
+    const comparableTarget = process.platform === 'win32' ? targetRel.toLowerCase() : targetRel;
     const isSafeNew = SAFE_NEW_FILES.some(p => p.test(rel));
 
-    // Block protected paths unless this is a known-safe companion file
-    if (isProtectedFixPath(rel)) {
+    // Block protected paths unless this is a known-safe companion file.
+    // Sensitive execution files are only editable when they are the explicit
+    // finding target (e.g. a dependency finding in package.json).
+    if (isProtectedFixPath(rel) || (isSensitiveExecPath(rel) && comparableRel !== comparableTarget)) {
       return { ok: false, reason: `protected path: ${f.path}` };
     }
 
@@ -162,7 +183,10 @@ function applyEdit(root, fileChange) {
     fileChange._createdByAppend = !existed;
     fileChange._appendApplied = '';
     // Avoid duplicate appends
-    if (existing.includes(fileChange.append.trim())) return;
+    if (existing.includes(fileChange.append.trim())) {
+      fileChange._afterHash = hashContent(existing);
+      return;
+    }
     const sep = existing && !existing.endsWith('\n') ? '\n' : '';
     fileChange._appendApplied = sep + fileChange.append;
     const updated = existing + fileChange._appendApplied;
@@ -209,8 +233,8 @@ export function restoreSnapshots(snapshots) {
 }
 
 /** Validate again after approval, then roll back any partially applied plan. */
-export function applyPlan(root, plan) {
-  const validation = validatePlan(root, plan);
+export function applyPlan(root, plan, options = {}) {
+  const validation = validatePlan(root, plan, options);
   if (!validation.ok) throw new Error(validation.reason);
   const snapshots = snapshotPlan(root, plan);
   try {
@@ -220,7 +244,7 @@ export function applyPlan(root, plan) {
     try {
       restoreSnapshots(snapshots);
     } catch (restoreError) {
-      throw new Error(`${err.message}; ${restoreError.message}`);
+      throw new Error(`${err.message}; ${restoreError.message}`, { cause: restoreError });
     }
     throw err;
   }
@@ -232,6 +256,9 @@ export function reversePlan(root, plan) {
   const changes = plan.files.map(file => {
     const abs = resolveProjectFile(root, file.path);
     if (isProtectedFixPath(path.relative(fs.realpathSync(root), abs))) throw new Error(`protected path: ${file.path}`);
+    if (typeof file._afterHash !== 'string' || !/^[a-f0-9]{64}$/i.test(file._afterHash)) {
+      throw new Error(`missing afterHash for ${file.path}`);
+    }
     const current = fs.readFileSync(abs, 'utf8');
     if (file._afterHash && hashContent(current) !== file._afterHash) {
       throw new Error(`file changed since fix: ${file.path}`);
@@ -251,7 +278,7 @@ export function reversePlan(root, plan) {
     let content = current;
     for (const edit of [...file.edits].reverse()) {
       const original = edit._resolvedFind ?? edit.find;
-      if (typeof edit.replace !== 'string' || typeof original !== 'string') throw new Error('invalid reverse edit');
+      if (typeof edit.replace !== 'string' || typeof original !== 'string' || !original) throw new Error('invalid reverse edit');
       const offset = file._afterHash && Number.isInteger(edit._offset) ? edit._offset : content.indexOf(edit.replace);
       if ((!file._afterHash && countOccurrences(content, edit.replace) !== 1) || offset < 0 ||
           content.slice(offset, offset + edit.replace.length) !== edit.replace) {
@@ -271,4 +298,41 @@ export function reversePlan(root, plan) {
     restoreSnapshots(snapshots);
     throw err;
   }
+}
+
+/** Resolve the undo ledger without following `.praxis` or ledger symlinks. */
+export function resolveFixLedger(root, { forWrite = false, file = 'fixes.jsonl' } = {}) {
+  const realRoot = fs.realpathSync(root);
+  const dir = path.join(realRoot, '.praxis');
+  const ledger = path.join(dir, file);
+  const inside = target => {
+    const rel = path.relative(realRoot, target);
+    return rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  };
+  if (fs.existsSync(dir)) {
+    const stat = fs.lstatSync(dir);
+    if (stat.isSymbolicLink()) throw new Error('unsafe ledger directory: .praxis is a symlink');
+    if (!stat.isDirectory()) throw new Error('unsafe ledger directory: .praxis is not a directory');
+    const realDir = fs.realpathSync(dir);
+    if (!inside(realDir)) throw new Error('unsafe ledger directory: escapes project');
+  } else if (!forWrite) {
+    throw new Error('fix ledger not found');
+  }
+  if (fs.existsSync(ledger)) {
+    const stat = fs.lstatSync(ledger);
+    if (stat.isSymbolicLink()) throw new Error(`unsafe ledger: ${file} is a symlink`);
+    if (!stat.isFile()) throw new Error(`unsafe ledger: ${file} is not a file`);
+    const realLedger = fs.realpathSync(ledger);
+    if (!inside(realLedger)) throw new Error(`unsafe ledger: ${file} escapes project`);
+  } else if (!forWrite) {
+    throw new Error('fix ledger not found');
+  }
+  return { root: realRoot, dir, file: ledger };
+}
+
+export function appendFixLedger(root, entry, file = 'fixes.jsonl') {
+  let paths = resolveFixLedger(root, { forWrite: true, file });
+  fs.mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
+  paths = resolveFixLedger(root, { forWrite: true, file });
+  fs.appendFileSync(paths.file, JSON.stringify(entry) + '\n', { encoding: 'utf8', mode: 0o600 });
 }

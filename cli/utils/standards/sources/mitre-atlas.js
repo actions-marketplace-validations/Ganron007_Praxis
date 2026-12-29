@@ -7,9 +7,10 @@
  */
 
 import { getTechniqueDetails, atlasSnapshot, isKnownTechnique } from '../atlas-knowledge.js';
+import { isAiContextFinding } from '../ai-context.js';
 
 export const name = 'mitre-atlas';
-export const version = '2024';
+export const version = '2026-04';
 export const title = 'MITRE ATLAS';
 export const description = 'Adversarial tactics, techniques, and case studies for AI systems.';
 export const url = 'https://atlas.mitre.org/';
@@ -35,20 +36,24 @@ export const controls = [
 export function mapFinding(finding) {
   const ids = new Set();
   const cwe = finding.cwe || '';
-  const owasp = finding.owasp || '';
+  const owasp = String(finding.owasp || '').replace(/^(ASI)-(\d+)/i, '$1$2').toUpperCase();
   const cat = finding.category || '';
   const rule = (finding.rule || '').toLowerCase();
   const title = (finding.title || '').toLowerCase();
+  const text = `${rule} ${title}`;
 
-  if (cat === 'supply-chain' || cat === 'deps' || owasp === 'ASI04') ids.add('AML.T0010');
-  if (owasp === 'ASI05' || /poison|tamper|memory/.test(rule + title)) { ids.add('AML.T0018'); ids.add('AML.T0034'); }
-  if (cat === 'secrets' || cwe === 'CWE-200' || cwe === 'CWE-312' || owasp === 'ASI06') { ids.add('AML.T0024'); ids.add('AML.T0057'); }
-  if (cat === 'api' && /llm|inference|model/.test(rule + title)) ids.add('AML.T0040');
-  if (/jailbreak|dan|roleplay|ignore.?instructions/.test(rule + title)) ids.add('AML.T0054');
-  if (/prompt.?inject|indirect.?inject/.test(rule + title) || owasp === 'ASI01') { ids.add('AML.T0043'); ids.add('AML.T0051'); }
-  if (owasp === 'ASI02' || /mcp|tool.?poison/.test(rule + title)) ids.add('AML.T0053');
-  if (/retrieval|vector.?store|rag\b|embedding/.test(rule + title)) ids.add('AML.T0070');
-  if (owasp === 'ASI10') ids.add('AML.T0048');
+  const aiCtx = isAiContextFinding(finding);
+
+  if ((cat === 'supply-chain' && aiCtx) || (cat === 'deps' && aiCtx) || owasp === 'ASI04') ids.add('AML.T0010');
+  if (owasp === 'ASI06' || (aiCtx && /poison|tamper|memory/.test(text))) { ids.add('AML.T0018'); ids.add('AML.T0034'); }
+  if (aiCtx && (cat === 'secrets' || cat === 'history' || cat === 'git-history' || cwe === 'CWE-200' || cwe === 'CWE-312')) { ids.add('AML.T0024'); ids.add('AML.T0057'); }
+  if (aiCtx && /llm|inference|model/.test(text)) ids.add('AML.T0040');
+  if (/jailbreak|dan|roleplay|ignore.?instructions/.test(text)) ids.add('AML.T0054');
+  if (/prompt.?inject|indirect.?inject/.test(text) || owasp === 'ASI01') { ids.add('AML.T0043'); ids.add('AML.T0051'); }
+  if (owasp === 'ASI02' || /mcp|tool.?poison/.test(text)) ids.add('AML.T0053');
+  if (owasp === 'ASI05' || (aiCtx && (cwe === 'CWE-78' || cwe === 'CWE-94'))) ids.add('AML.T0053');
+  if (/retrieval|vector.?store|rag\b|embedding/.test(text) || owasp === 'ASI06') ids.add('AML.T0070');
+  if (owasp === 'ASI08' || owasp === 'ASI10') ids.add('AML.T0048');
 
   return [...ids];
 }

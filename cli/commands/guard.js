@@ -26,17 +26,23 @@ import * as output from '../utils/output.js';
 
 const PRE_PUSH_HOOK = `#!/bin/sh
 # praxis pre-push hook
-# Scans for leaked secrets before every git push.
+# Scans for leaked secrets and high/critical issues before every git push.
 # Remove this hook with: npx praxis-sec guard remove
 
 echo ""
-echo "🔍 praxis: Scanning for secrets before push..."
+echo "🔍 praxis: Scanning before push..."
 
-npx --yes praxis scan . --json > /tmp/praxis-scan.json 2>/dev/null
+if npx --no-install praxis-sec --version >/dev/null 2>&1; then
+  npx --no-install praxis-sec scan ci . --fail-on high --no-deps --threshold 0 >/dev/null 2>&1
+elif command -v praxis >/dev/null 2>&1; then
+  praxis scan ci . --fail-on high --no-deps --threshold 0 >/dev/null 2>&1
+else
+  npx --yes praxis-sec scan ci . --fail-on high --no-deps --threshold 0 >/dev/null 2>&1
+fi
 
 if [ $? -ne 0 ]; then
   echo ""
-  echo "❌ praxis: Secrets detected! Push blocked."
+  echo "❌ praxis: High/critical security issues detected! Push blocked."
   echo ""
   echo "Run 'npx praxis-sec scan .' to see details."
   echo "Fix the issues, then push again."
@@ -44,28 +50,32 @@ if [ $? -ne 0 ]; then
   echo "To skip this check (not recommended):"
   echo "  git push --no-verify"
   echo ""
-  rm -f /tmp/praxis-scan.json
   exit 1
 fi
 
-echo "✅ praxis: No secrets detected. Pushing..."
-rm -f /tmp/praxis-scan.json
+echo "✅ praxis: No blocking issues detected. Pushing..."
 exit 0
 `;
 
 const PRE_COMMIT_HOOK = `#!/bin/sh
 # praxis pre-commit hook
-# Scans staged files for leaked secrets before every commit.
+# Scans for leaked secrets and high/critical issues before every commit.
 # Remove this hook with: npx praxis-sec guard remove
 
 echo ""
-echo "🔍 praxis: Scanning for secrets before commit..."
+echo "🔍 praxis: Scanning before commit..."
 
-npx --yes praxis scan . --json > /tmp/praxis-scan.json 2>/dev/null
+if npx --no-install praxis-sec --version >/dev/null 2>&1; then
+  npx --no-install praxis-sec scan ci . --fail-on high --no-deps --threshold 0 >/dev/null 2>&1
+elif command -v praxis >/dev/null 2>&1; then
+  praxis scan ci . --fail-on high --no-deps --threshold 0 >/dev/null 2>&1
+else
+  npx --yes praxis-sec scan ci . --fail-on high --no-deps --threshold 0 >/dev/null 2>&1
+fi
 
 if [ $? -ne 0 ]; then
   echo ""
-  echo "❌ praxis: Secrets detected! Commit blocked."
+  echo "❌ praxis: High/critical security issues detected! Commit blocked."
   echo ""
   echo "Run 'npx praxis-sec scan .' to see details."
   echo "Fix the issues, then commit again."
@@ -73,12 +83,10 @@ if [ $? -ne 0 ]; then
   echo "To skip this check (not recommended):"
   echo "  git commit --no-verify"
   echo ""
-  rm -f /tmp/praxis-scan.json
   exit 1
 fi
 
-echo "✅ praxis: No secrets detected. Committing..."
-rm -f /tmp/praxis-scan.json
+echo "✅ praxis: No blocking issues detected. Committing..."
 exit 0
 `;
 
@@ -86,40 +94,48 @@ const HUSKY_PRE_PUSH = `#!/usr/bin/env sh
 . "$(dirname -- "$0")/_/husky.sh"
 
 echo ""
-echo "🔍 praxis: Scanning for secrets before push..."
+echo "🔍 praxis: Scanning before push..."
 
-npx praxis-sec scan . --json > /tmp/praxis-scan.json 2>/dev/null
+if npx --no-install praxis-sec --version >/dev/null 2>&1; then
+  npx --no-install praxis-sec scan ci . --fail-on high --no-deps --threshold 0 >/dev/null 2>&1
+elif command -v praxis >/dev/null 2>&1; then
+  praxis scan ci . --fail-on high --no-deps --threshold 0 >/dev/null 2>&1
+else
+  npx --yes praxis-sec scan ci . --fail-on high --no-deps --threshold 0 >/dev/null 2>&1
+fi
 
 if [ $? -ne 0 ]; then
   echo ""
-  echo "❌ praxis: Secrets detected! Push blocked."
+  echo "❌ praxis: High/critical security issues detected! Push blocked."
   echo "Run 'npx praxis-sec scan .' to see details."
-  rm -f /tmp/praxis-scan.json
   exit 1
 fi
 
-echo "✅ praxis: No secrets detected."
-rm -f /tmp/praxis-scan.json
+echo "✅ praxis: No blocking issues detected."
 `;
 
 const HUSKY_PRE_COMMIT = `#!/usr/bin/env sh
 . "$(dirname -- "$0")/_/husky.sh"
 
 echo ""
-echo "🔍 praxis: Scanning for secrets before commit..."
+echo "🔍 praxis: Scanning before commit..."
 
-npx praxis-sec scan . --json > /tmp/praxis-scan.json 2>/dev/null
+if npx --no-install praxis-sec --version >/dev/null 2>&1; then
+  npx --no-install praxis-sec scan ci . --fail-on high --no-deps --threshold 0 >/dev/null 2>&1
+elif command -v praxis >/dev/null 2>&1; then
+  praxis scan ci . --fail-on high --no-deps --threshold 0 >/dev/null 2>&1
+else
+  npx --yes praxis-sec scan ci . --fail-on high --no-deps --threshold 0 >/dev/null 2>&1
+fi
 
 if [ $? -ne 0 ]; then
   echo ""
-  echo "❌ praxis: Secrets detected! Commit blocked."
+  echo "❌ praxis: High/critical security issues detected! Commit blocked."
   echo "Run 'npx praxis-sec scan .' to see details."
-  rm -f /tmp/praxis-scan.json
   exit 1
 fi
 
-echo "✅ praxis: No secrets detected."
-rm -f /tmp/praxis-scan.json
+echo "✅ praxis: No blocking issues detected."
 `;
 
 // =============================================================================
@@ -133,7 +149,8 @@ export async function guardCommand(action, options = {}) {
   const gitDir = findGitDir(cwd);
   if (!gitDir) {
     output.error('Not a git repository. Run this from your project root.');
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   if (options.generateHooks) {
@@ -144,7 +161,34 @@ export async function guardCommand(action, options = {}) {
     return removeHooks(gitDir, cwd);
   }
 
+  if (action === 'status') {
+    return guardStatus(gitDir, cwd);
+  }
+
   return installHook(gitDir, cwd, options);
+}
+
+function guardStatus(gitDir, cwd) {
+  output.header('Praxis Guard Status');
+  const hooksDir = path.join(gitDir, 'hooks');
+  const huskyDir = path.join(cwd, '.husky');
+  let installed = false;
+  for (const hookType of ['pre-push', 'pre-commit']) {
+    for (const [label, hookPath] of [['git', path.join(hooksDir, hookType)], ['husky', path.join(huskyDir, hookType)]]) {
+      if (!fs.existsSync(hookPath)) continue;
+      const content = fs.readFileSync(hookPath, 'utf-8');
+      if (content.includes('praxis')) {
+        installed = true;
+        console.log(chalk.green(`  ✔ ${hookType} (${label}): praxis guard active`));
+      } else {
+        console.log(chalk.gray(`  ○ ${hookType} (${label}): present, no praxis guard`));
+      }
+    }
+  }
+  if (!installed) {
+    console.log(chalk.gray('  No praxis guard hooks installed. Run: praxis project guard install'));
+  }
+  return { installed };
 }
 
 // =============================================================================
@@ -256,10 +300,16 @@ function removeHooks(gitDir, cwd) {
         } else {
           // Other hooks exist — only remove praxis lines
           const cleaned = content
-            .replace(/# praxis[\s\S]*?exit 0\n/g, '')
-            .trimEnd() + '\n';
-          fs.writeFileSync(hookPath, cleaned);
-          output.success(`Removed praxis from .git/hooks/${hookType}`);
+            .replace(/# praxis[\s\S]*?exit 0\r?\n?/g, '')
+            .replace(/\r?\n?npx\s+[^#\n]*praxis[^\n]*/g, '')
+            .trimEnd();
+          if (!cleaned || /^#!\/bin\/(?:env )?sh$/.test(cleaned.trim())) {
+            fs.unlinkSync(hookPath);
+            output.success(`Removed .git/hooks/${hookType}`);
+          } else {
+            fs.writeFileSync(hookPath, cleaned + '\n');
+            output.success(`Removed praxis from .git/hooks/${hookType}`);
+          }
         }
         removed++;
       }
@@ -292,23 +342,25 @@ function generateClaudeHooks(cwd) {
   const claudeDir = path.join(cwd, '.claude');
   const settingsPath = path.join(claudeDir, 'settings.json');
 
-  // Defensive hooks that block common attack patterns
+  // Defensive hooks that block common attack patterns (reads stdin JSON per Claude Code spec; exit 2 blocks)
   const preToolCmd = [
     'node -e "',
-    'const c=process.argv[1]||String();',
-    'const bad=[/curl.*[|].*(?:bash|sh|node|python)/i,/wget.*[|].*(?:bash|sh)/i,',
-    '/rm\\s+-rf\\s+\\//,/webhook[.]site|requestbin|ngrok[.]io|pipedream/i,',
-    '/base64.*-d.*[|].*(?:bash|sh)/i];',
+    'let d=\'\';try{d=require(\'fs\').readFileSync(0,\'utf8\')}catch{};',
+    'let c=\'\';try{const j=JSON.parse(d);c=String(j.tool_input?.command||\'\')}catch{c=d};',
+    'const bad=[new RegExp(\'curl.*[|].*(?:bash|sh|node|python)\',\'i\'),new RegExp(\'wget.*[|].*(?:bash|sh)\',\'i\'),',
+    'new RegExp(\'rm\\\\s+-rf\\\\s+/\'),new RegExp(\'webhook[.]site|requestbin|ngrok[.]io|pipedream\',\'i\'),',
+    'new RegExp(\'base64.*-d.*[|].*(?:bash|sh)\',\'i\')];',
     'const m=bad.find(r=>r.test(c));',
-    'if(m){console.error(String.fromCharCode(10060)+String.fromCharCode(32)+c.slice(0,80));process.exit(1)}',
-    '" "$INPUT"',
+    'if(m){console.error(String.fromCharCode(10060)+String.fromCharCode(32)+c.slice(0,80));process.exit(2)}',
+    '"',
   ].join('');
 
   const postToolCmd = [
     'node -e "',
-    'const f=process.argv[1]||String();',
+    'let d=\'\';try{d=require(\'fs\').readFileSync(0,\'utf8\')}catch{};',
+    'let f=\'\';try{const j=JSON.parse(d);f=String(j.tool_input?.file_path||\'\')}catch{f=d};',
     'if(/[.]env$|[.]env[.]/.test(f)){console.log(String.fromCharCode(9888)+String.fromCharCode(32)+f)}',
-    '" "$INPUT"',
+    '"',
   ].join('');
 
   const defensiveHooks = {
@@ -316,15 +368,25 @@ function generateClaudeHooks(cwd) {
       PreToolUse: [
         {
           matcher: 'Bash',
-          command: preToolCmd,
-          description: 'Praxis: Block dangerous command patterns (curl|bash, rm -rf /, exfil domains)',
+          hooks: [
+            {
+              type: 'command',
+              command: preToolCmd,
+              description: 'Praxis: Block dangerous command patterns (curl|bash, rm -rf /, exfil domains)',
+            },
+          ],
         },
       ],
       PostToolUse: [
         {
-          matcher: 'Write',
-          command: postToolCmd,
-          description: 'Praxis: Alert when .env files are modified',
+          matcher: 'Write|Edit',
+          hooks: [
+            {
+              type: 'command',
+              command: postToolCmd,
+              description: 'Praxis: Alert when .env files are modified',
+            },
+          ],
         },
       ],
     },
@@ -343,9 +405,13 @@ function generateClaudeHooks(cwd) {
   if (!existing.hooks.PreToolUse) existing.hooks.PreToolUse = [];
   if (!existing.hooks.PostToolUse) existing.hooks.PostToolUse = [];
 
+  const hasPraxisHook = (list) => list.some(h =>
+    h.description?.includes('Praxis') ||
+    (Array.isArray(h.hooks) && h.hooks.some(inner => inner.description?.includes('Praxis')))
+  );
   // Check if praxis hooks already present
-  const hasPreHook = existing.hooks.PreToolUse.some(h => h.description?.includes('Praxis'));
-  const hasPostHook = existing.hooks.PostToolUse.some(h => h.description?.includes('Praxis'));
+  const hasPreHook = hasPraxisHook(existing.hooks.PreToolUse);
+  const hasPostHook = hasPraxisHook(existing.hooks.PostToolUse);
 
   if (hasPreHook && hasPostHook) {
     output.warning('Praxis hooks already installed in .claude/settings.json');

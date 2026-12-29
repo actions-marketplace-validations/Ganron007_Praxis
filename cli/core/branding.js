@@ -11,8 +11,8 @@ import chalk from 'chalk';
 
 export const PRODUCT_NAME = 'praxis';
 export const PRODUCT_DISPLAY = 'Praxis';
-export const TAGLINE = 'From finding to fix, on autopilot.';
-export const SUBTITLE = '28 agents. AI-native security with agentic remediation.';
+export const TAGLINE = 'AI/LLM/ML risk assessment & remediation, on autopilot.';
+export const SUBTITLE = '28 agents. AI, RAG, MCP, model & code vulnerability assessment.';
 
 /**
  * Print the praxis ASCII banner. Call at the top of any command that

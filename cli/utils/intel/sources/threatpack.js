@@ -22,8 +22,8 @@ import { fetchText } from '../http.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SEED_PATH = path.join(__dirname, '..', '..', '..', 'data', 'threatpacks', 'latest.json');
 
-const DEFAULT_URL = 'https://raw.githubusercontent.com/Ganron007/Praxis/main/cli/data/threatpacks/latest.json';
-const TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7d
+export const DEFAULT_URL = 'https://raw.githubusercontent.com/Ganron007/Praxis/master/cli/data/threatpacks/latest.json';
+export const TTL = 7 * 24 * 60 * 60 * 1000; // 7d
 
 export const name = 'threatpack';
 export const tier = 'core';
@@ -54,6 +54,11 @@ export async function fetchAll() {
       probes: pack.probes,
       eaa: pack.eaa || [],
       gateways: pack.gateways || [],
+      // FEAT-03: signature envelope passes through untouched so the loader
+      // can verify at apply time (missing fields = unsigned = rejected).
+      ...(pack.signature ? { signature: pack.signature } : {}),
+      ...(pack.signedBy ? { signedBy: pack.signedBy } : {}),
+      ...(pack.algorithm ? { algorithm: pack.algorithm } : {}),
       fetchedRemote: true,
     };
   } catch {

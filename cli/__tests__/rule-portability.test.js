@@ -116,7 +116,7 @@ describe('rule export — YAML and ids', () => {
   });
 
   it('slugifies a human label into an identifier', () => {
-    assert.equal(toRuleId({ name: 'AWS Access Key ID' }), 'AWS_ACCESS_KEY_ID');
+    assert.equal(toRuleId({ rule: 'AWS Access Key ID' }), 'AWS_ACCESS_KEY_ID');
     assert.equal(toRuleId({ rule: 'CMD_INJECTION' }), 'CMD_INJECTION');
     assert.equal(toRuleId({}), null);
   });
@@ -246,13 +246,29 @@ describe('rule import', () => {
     assert.ok(r.accepted[0].jsFlags.includes('i'), 'flags must survive');
   });
 
-  it('rejects Semgrep YAML with an explanation, not a silent failure', () => {
+  it('imports the Praxis-emitted Semgrep YAML subset (round-trip)', async () => {
+    const { toSemgrepYAML } = await import('../utils/rule-registry.js');
     const dir = mkTmp();
     const file = path.join(dir, 'rules.yaml');
-    fs.writeFileSync(file, '- id: R1\n');
+    fs.writeFileSync(file, toSemgrepYAML([
+      { id: 'YAML_R1', portablePattern: '(?i)password\\s*=', severity: 'high', description: 'Hardcoded password assignment', cwe: 'CWE-798', owasp: 'LLM02:2025', origin: 'test' },
+    ]));
+    const r = loadPortableBundle(file);
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.accepted.length, 1);
+    assert.equal(r.accepted[0].id, 'YAML_R1');
+    assert.equal(r.accepted[0].severity, 'high');
+    assert.equal(r.accepted[0].cwe, 'CWE-798');
+    assert.ok(r.accepted[0].jsFlags.includes('i'));
+  });
+
+  it('rejects YAML outside the Praxis subset with a stated reason', () => {
+    const dir = mkTmp();
+    const file = path.join(dir, 'rules.yaml');
+    fs.writeFileSync(file, '- id: R1\n  patterns:\n    - pattern: |\n        block scalar here\n');
     const r = loadPortableBundle(file);
     assert.equal(r.ok, false);
-    assert.match(r.error, /YAML is an export format, not an import format/);
+    assert.match(r.error, /unsupported YAML construct/);
   });
 
   it('rejects rules it cannot execute, with a stated reason', () => {

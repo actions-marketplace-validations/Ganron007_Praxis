@@ -57,7 +57,8 @@ export async function legalCommand(targetPath = '.', options = {}) {
 
   if (!fs.existsSync(absolutePath)) {
     output.error(`Path does not exist: ${absolutePath}`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   if (!options.json) {
@@ -73,7 +74,7 @@ export async function legalCommand(targetPath = '.', options = {}) {
     : ora({ text: 'Scanning dependency manifests…', color: 'cyan' }).start();
 
   const agent = new LegalRiskAgent();
-  let findings = [];
+  let findings;
 
   try {
     findings = await agent.analyze({ rootPath: absolutePath, files: [] });
@@ -81,13 +82,15 @@ export async function legalCommand(targetPath = '.', options = {}) {
   } catch (err) {
     if (spinner) spinner.stop();
     output.error(`Legal scan failed: ${err.message}`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   // ── JSON output ────────────────────────────────────────────────────────────
   if (options.json) {
     console.log(JSON.stringify({ findings, total: findings.length }, null, 2));
-    process.exit(findings.length > 0 ? 1 : 0);
+    process.exitCode = findings.length > 0 ? 1 : 0;
+    return;
   }
 
   // ── Human-readable output ──────────────────────────────────────────────────
@@ -155,5 +158,5 @@ export async function legalCommand(targetPath = '.', options = {}) {
   console.log(chalk.gray('     Review each finding and remove the affected dependency before releasing.'));
   console.log();
 
-  process.exit(1);
+  process.exitCode = 1;
 }

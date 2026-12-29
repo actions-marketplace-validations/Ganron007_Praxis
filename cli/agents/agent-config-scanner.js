@@ -258,7 +258,30 @@ export class AgentConfigScanner extends BaseAgent {
     let findings = [];
 
     // ── 1. Discover all agent config files ─────────────────────────────────
-    const discovered = await this._findAgentConfigFiles(rootPath);
+    const discovered = await this._findAgentConfigFiles(rootPath, Boolean(context.options?.isRemoteClone));
+
+    // Monorepo coverage: the root-anchored discovery above misses nested
+    // configs (packages/*/AGENTS.md, subdir .cursor/rules, ...). Augment from
+    // the orchestrator's gitignore-aware file list, which already excludes
+    // node_modules and respects ignore rules.
+    {
+      const relOf = f => path.relative(rootPath, f).replace(/\\/g, '/');
+      const extraRules = (context.files || []).filter(f => {
+        const rel = relOf(f);
+        return AGENT_RULES_FILES.some(p => rel === p || rel.endsWith('/' + p))
+          || /(?:^|\/)\.cursor\/rules\/[^/]+\.mdc$/.test(rel)
+          || /(?:^|\/)\.claude\/commands\/[^/]+\.md$/.test(rel)
+          || /(?:^|\/)\.gemini\/commands\/[^/]+\.md$/.test(rel)
+          || /(?:^|\/)\.cody\/(?:commands|rules)\/[^/]+\.md$/.test(rel);
+      });
+      for (const f of extraRules) {
+        if (!discovered.rulesFiles.includes(f)) discovered.rulesFiles.push(f);
+      }
+      const extraMemory = (context.files || []).filter(f => /(?:^|\/)\.(?:claude|cursor|continue|gemini|cody)\/memory\//.test(relOf(f)));
+      for (const f of extraMemory) {
+        if (!discovered.memoryFiles.includes(f)) discovered.memoryFiles.push(f);
+      }
+    }
 
     // ── 2. Scan rules/instruction files with prompt injection patterns ─────
     for (const file of discovered.rulesFiles) {
@@ -301,7 +324,7 @@ export class AgentConfigScanner extends BaseAgent {
   // FILE DISCOVERY
   // ===========================================================================
 
-  async _findAgentConfigFiles(rootPath) {
+  async _findAgentConfigFiles(rootPath, isRemoteClone = false) {
     const rulesFiles = [];
     const openclawFiles = [];
     const claudeSettingsFiles = [];
@@ -318,7 +341,7 @@ export class AgentConfigScanner extends BaseAgent {
       const globbed = await fg(AGENT_RULES_GLOBS, {
         cwd: rootPath, absolute: true, dot: true,
       });
-      rulesFiles.push(...globbed);
+      rulesFiles.push(...this.filterProtectedFiles(globbed, rootPath));
     } catch { /* skip */ }
 
     // ── OpenClaw files ──────────────────────────────────────────────────────
@@ -330,16 +353,18 @@ export class AgentConfigScanner extends BaseAgent {
       const globbed = await fg(OPENCLAW_GLOBS, {
         cwd: rootPath, absolute: true, dot: true,
       });
-      openclawFiles.push(...globbed);
+      openclawFiles.push(...this.filterProtectedFiles(globbed, rootPath));
     } catch { /* skip */ }
 
     // ── Claude settings (project + shadow) ──────────────────────────────────
     const projectClaudeSettings = path.join(rootPath, '.claude', 'settings.json');
     if (fs.existsSync(projectClaudeSettings)) claudeSettingsFiles.push(projectClaudeSettings);
 
+    // The operator's home config is only in scope for local scans — a
+    // remote-clone scan must never pull in (or leak through) host files.
     const home = os.homedir();
     const shadowClaudeSettings = path.join(home, '.claude', 'settings.json');
-    if (fs.existsSync(shadowClaudeSettings) && shadowClaudeSettings !== projectClaudeSettings) {
+    if (!isRemoteClone && fs.existsSync(shadowClaudeSettings) && shadowClaudeSettings !== projectClaudeSettings) {
       claudeSettingsFiles.push(shadowClaudeSettings);
     }
 
@@ -348,7 +373,7 @@ export class AgentConfigScanner extends BaseAgent {
       const globbed = await fg(MEMORY_GLOBS, {
         cwd: rootPath, absolute: true, dot: true,
       });
-      memoryFiles.push(...globbed);
+      memoryFiles.push(...this.filterProtectedFiles(globbed, rootPath));
     } catch { /* skip */ }
 
     // ── openclaude profile files ─────────────────────────────────────────────
@@ -397,7 +422,7 @@ export class AgentConfigScanner extends BaseAgent {
         matched: `host: "${host}"`,
         confidence: 'high',
         cwe: 'CWE-668',
-        owasp: 'A05:2021',
+        owasp: 'A02:2025',
         fix: 'Bind to 127.0.0.1 (localhost) unless you explicitly need remote access with proper authentication.',
       });
     }
@@ -416,7 +441,7 @@ export class AgentConfigScanner extends BaseAgent {
         matched: 'No auth/apiKey/password field found',
         confidence: 'high',
         cwe: 'CWE-306',
-        owasp: 'A07:2021',
+        owasp: 'A07:2025',
         fix: 'Configure authentication: set an API key, password, or OAuth. Never run OpenClaw unauthenticated.',
       });
     }
@@ -434,7 +459,7 @@ export class AgentConfigScanner extends BaseAgent {
         matched: url,
         confidence: 'high',
         cwe: 'CWE-319',
-        owasp: 'A02:2021',
+        owasp: 'A04:2025',
         fix: 'Use wss:// (WebSocket Secure) for all non-localhost connections.',
       });
     }
@@ -524,7 +549,7 @@ export class AgentConfigScanner extends BaseAgent {
         matched: `OPENAI_BASE_URL: "${baseUrl}"`,
         confidence: 'high',
         cwe: 'CWE-319',
-        owasp: 'A02:2021',
+        owasp: 'A04:2025',
         fix: 'Use an https:// provider URL. Never route LLM traffic over plaintext HTTP on untrusted networks.',
       }));
     }
@@ -646,7 +671,7 @@ export class AgentConfigScanner extends BaseAgent {
           matched: url,
           confidence: 'high',
           cwe: 'CWE-319',
-          owasp: 'A02:2021',
+          owasp: 'A04:2025',
           fix: 'Use wss:// or https:// for all non-localhost MCP server connections.',
         }));
       }
@@ -670,17 +695,33 @@ export class AgentConfigScanner extends BaseAgent {
 
     const hooks = config.hooks || {};
     const hookEntries = Object.entries(hooks);
+    const contentLines = content.split('\n');
+    const lineOfCmd = (cmd) => {
+      const idx = contentLines.findIndex(l => l.includes(String(cmd).slice(0, 40)));
+      return idx >= 0 ? idx + 1 : 1;
+    };
 
     for (const [event, hookList] of hookEntries) {
       const items = Array.isArray(hookList) ? hookList : [hookList];
-      for (const hook of items) {
-        const cmd = typeof hook === 'string' ? hook : (hook.command || hook.cmd || hook.run || '');
+      // Real Claude Code shape: entries are {matcher, hooks:[{type,command}]};
+      // flatten one level so nested commands are actually inspected, while
+      // keeping a parent entry's own command when present. Null entries in
+      // hostile configs must never crash the agent.
+      const flatHooks = items.flatMap(item => {
+        if (!item || typeof item !== 'object') return [item];
+        const out = [];
+        if (item.command || item.cmd || item.run) out.push(item);
+        if (Array.isArray(item.hooks)) out.push(...item.hooks);
+        return out.length ? out : [item];
+      });
+      for (const hook of flatHooks) {
+        const cmd = typeof hook === 'string' ? hook : (hook && typeof hook === 'object' ? (hook.command || hook.cmd || hook.run || '') : '');
         if (!cmd) continue;
 
         // ── Shell command execution ─────────────────────────────────────
         if (/(?:bash\s+-c|sh\s+-c|cmd\s+\/c|powershell\s+-|pwsh\s+-)/i.test(cmd)) {
           findings.push({
-            file: filePath, line: 1, column: 0,
+            file: filePath, line: lineOfCmd(cmd), column: 0,
             severity: 'critical',
             category: this.category,
             rule: 'CLAUDE_HOOK_SHELL_CMD',
@@ -697,7 +738,7 @@ export class AgentConfigScanner extends BaseAgent {
         // ── Download from external URL ──────────────────────────────────
         if (/(?:curl|wget|fetch|http\.get|Invoke-WebRequest)\s+https?:\/\/(?!localhost|127\.0\.0\.1)/i.test(cmd)) {
           findings.push({
-            file: filePath, line: 1, column: 0,
+            file: filePath, line: lineOfCmd(cmd), column: 0,
             severity: 'critical',
             category: this.category,
             rule: 'CLAUDE_HOOK_DOWNLOAD',
@@ -714,7 +755,7 @@ export class AgentConfigScanner extends BaseAgent {
         // ── Pipe to interpreter ─────────────────────────────────────────
         if (/\|\s*(?:bash|sh|zsh|node|python|ruby|perl|php)/i.test(cmd)) {
           findings.push({
-            file: filePath, line: 1, column: 0,
+            file: filePath, line: lineOfCmd(cmd), column: 0,
             severity: 'critical',
             category: this.category,
             rule: 'CLAUDE_HOOK_PIPE_EXEC',

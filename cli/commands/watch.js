@@ -14,9 +14,10 @@ import fs from 'fs';
 import path from 'path';
 import chalk from 'chalk';
 import { displayPath } from '../core/paths.js';
-import { execFileSync } from 'child_process';
-import { SKIP_DIRS, SKIP_EXTENSIONS, SKIP_FILENAMES, SECRET_PATTERNS, SECURITY_PATTERNS } from '../utils/patterns.js';
-import { isHighEntropyMatch, getConfidence, isDocumentedSecretExample } from '../utils/entropy.js';
+import { execFileSafe } from '../core/safe-exec.js';
+import { SKIP_DIRS, SKIP_EXTENSIONS, SKIP_FILENAMES, SECRET_PATTERNS } from '../utils/patterns.js';
+import { getLightweightCodePatterns } from '../utils/lightweight-patterns.js';
+import { scanFileSecrets, discoverProjectFiles } from '../core/scanner.js';
 import * as output from '../utils/output.js';
 import { ScoringEngine } from '../agents/scoring-engine.js';
 
@@ -29,6 +30,72 @@ const AGENT_CONFIG_PATTERNS = [
   '.cursor/mcp.json', '.vscode/mcp.json',
 ];
 
+/**
+ * Create a recursive watcher, or a polling watcher when `options.poll` is
+ * set (network drives / platforms without recursive fs.watch). Polling diffs
+ * mtime+size snapshots over the gitignore-aware discovered file set and
+ * invokes the same `(eventType, relativeFilename)` callback contract.
+ */
+export function createWatcher(rootPath, options = {}, onChange) {
+  if (options.poll) return createPollingWatcher(rootPath, options, onChange);
+  try {
+    return fs.watch(rootPath, { recursive: true }, onChange);
+  } catch (err) {
+    if (err && err.code === 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM') {
+      output.info('Recursive watch unavailable on this platform — falling back to polling.');
+      return createPollingWatcher(rootPath, options, onChange);
+    }
+    throw err;
+  }
+}
+
+export function createPollingWatcher(rootPath, options = {}, onChange) {
+  const intervalMs = options.pollInterval || 1000;
+  const snapshot = new Map();
+  let scanning = false;
+  let closed = false;
+
+  async function scan(first = false) {
+    if (scanning || closed) return;
+    scanning = true;
+    try {
+      const files = await discoverProjectFiles(rootPath);
+      const seen = new Set();
+      for (const file of files) {
+        let stat;
+        try { stat = fs.statSync(file); } catch { continue; }
+        const rel = path.relative(rootPath, file).replace(/\\/g, '/');
+        seen.add(rel);
+        const sig = `${stat.mtimeMs}:${stat.size}`;
+        if (!first && snapshot.get(rel) !== sig) onChange('change', rel);
+        snapshot.set(rel, sig);
+      }
+      if (!first) {
+        for (const rel of [...snapshot.keys()]) {
+          if (!seen.has(rel)) {
+            snapshot.delete(rel);
+            onChange('rename', rel);
+          }
+        }
+      }
+    } catch {
+      // Transient fs races while files are being written are normal.
+    } finally {
+      scanning = false;
+    }
+  }
+
+  void scan(true);
+  const timer = setInterval(() => { void scan(false); }, intervalMs);
+  if (timer.unref) timer.unref();
+  return {
+    close() {
+      closed = true;
+      clearInterval(timer);
+    },
+  };
+}
+
 // Watch state persistence
 const WATCH_DB_DIR = '.praxis';
 const WATCH_DB_FILE = 'watch.json';
@@ -38,7 +105,8 @@ export async function watchCommand(targetPath = '.', options = {}) {
 
   if (!fs.existsSync(absolutePath)) {
     output.error(`Path does not exist: ${absolutePath}`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   // Status mode: print current watch state and exit
@@ -48,10 +116,10 @@ export async function watchCommand(targetPath = '.', options = {}) {
 
   // Config-only watch mode
   if (options.configs) {
-    return watchConfigs(absolutePath);
+    return watchConfigs(absolutePath, options);
   }
 
-  // Stateful mode: persistent K2.6 session (subset of deep)
+  // Stateful mode: persistent LLM session (subset of deep)
   if (options.stateful) {
     return watchStateful(absolutePath, options);
   }
@@ -69,14 +137,14 @@ export async function watchCommand(targetPath = '.', options = {}) {
   console.log(chalk.gray('  Press Ctrl+C to stop'));
   console.log();
 
-  const allPatterns = [...SECRET_PATTERNS, ...SECURITY_PATTERNS];
+  const allPatterns = [...SECRET_PATTERNS, ...getLightweightCodePatterns()];
   const skipDirSet = SKIP_DIRS;
   let debounceTimer = null;
   const pendingFiles = new Set();
 
   // Use fs.watch recursively
   try {
-    const watcher = fs.watch(absolutePath, { recursive: true }, (eventType, filename) => { // praxis-ignore — filename from fs.watch OS event, not user input
+    const watcher = createWatcher(absolutePath, options, (eventType, filename) => { // praxis-ignore — filename from fs.watch OS event, not user input
       if (!filename) return; // praxis-ignore
 
       const fullPath = path.join(absolutePath, filename); // praxis-ignore API_PATH_IN_FILENAME — filename from fs.watch OS events, path.join with absolute base // praxis-ignore — filename from fs.watch, not user input
@@ -118,7 +186,8 @@ export async function watchCommand(targetPath = '.', options = {}) {
   } catch (err) {
     output.error(`Watch failed: ${err.message}`);
     console.log(chalk.gray('  Try: npx praxis-sec watch . --poll'));
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 }
 
@@ -136,7 +205,7 @@ function scanChangedFiles(files, patterns, rootPath) {
       continue;
     }
 
-    const findings = scanFile(filePath, patterns);
+    const findings = scanFileSecrets(filePath, { patterns, dedupBy: 'matched' });
     if (findings.length > 0) {
       totalFindings += findings.length;
       const relPath = path.relative(rootPath, filePath);
@@ -161,48 +230,11 @@ function scanChangedFiles(files, patterns, rootPath) {
   }
 }
 
-function scanFile(filePath, patterns) {
-  const findings = [];
-  try {
-    const content = fs.readFileSync(filePath, 'utf-8');
-    const lines = content.split('\n');
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (/praxis-ignore/i.test(line)) continue;
-
-      for (const pattern of patterns) {
-        pattern.pattern.lastIndex = 0;
-        let match;
-        while ((match = pattern.pattern.exec(line)) !== null) {
-          if (isDocumentedSecretExample(pattern.name, match[0])) continue;
-          if (pattern.requiresEntropyCheck && !isHighEntropyMatch(match[0])) continue;
-          findings.push({
-            line: i + 1,
-            patternName: pattern.name,
-            severity: pattern.severity,
-            matched: match[0],
-            category: pattern.category || 'secret',
-          });
-        }
-      }
-    }
-  } catch { /* skip */ }
-
-  const seen = new Set();
-  return findings.filter(f => {
-    const key = `${f.line}:${f.matched}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-}
-
 // =============================================================================
 // CONFIG-ONLY WATCH MODE
 // =============================================================================
 
-async function watchConfigs(absolutePath) {
+async function watchConfigs(absolutePath, options = {}) {
   console.log();
   output.header('Praxis — Agent Config Watch');
   console.log();
@@ -215,7 +247,7 @@ async function watchConfigs(absolutePath) {
   const pendingFiles = new Set();
 
   try {
-    const watcher = fs.watch(absolutePath, { recursive: true }, (eventType, filename) => {
+    const watcher = createWatcher(absolutePath, options, (eventType, filename) => {
       if (!filename) return;
 
       // Check if this is an agent config file
@@ -250,7 +282,8 @@ async function watchConfigs(absolutePath) {
 
   } catch (err) {
     output.error(`Watch failed: ${err.message}`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 }
 
@@ -304,7 +337,7 @@ async function watchStateful(absolutePath, options = {}) {
   const scoringEngine = new ScoringEngine();
 
   console.log();
-  output.header('Praxis — Stateful Watch Mode (Kimi K2.6)');
+  output.header('Praxis — Stateful Watch Mode');
   console.log();
   console.log(chalk.cyan('  Persistent security session — context builds over time'));
   console.log(chalk.gray(`  Debounce: ${debounceMs}ms`));
@@ -312,14 +345,17 @@ async function watchStateful(absolutePath, options = {}) {
   console.log();
 
   const watcher = StatefulWatcher.create(absolutePath, {
-    provider: options.provider || 'kimi',
-    model: options.model || 'kimi-k2.6',
+    provider: options.provider,
+    baseUrl: options.baseUrl,
+    local: options.local,
+    model: options.model,
     verbose: options.verbose,
   });
 
   if (!watcher) {
-    output.error('Stateful watch requires MOONSHOT_API_KEY. Set it and retry.');
-    process.exit(1);
+    output.error('Stateful watch requires an LLM provider. Configure OPENAI_API_KEY (or another provider key / OPENAI_BASE_URL) in .env, or pass --provider / --local.');
+    process.exitCode = 1;
+    return;
   }
 
   // Prime session with baseline
@@ -392,7 +428,7 @@ async function watchStateful(absolutePath, options = {}) {
   };
 
   try {
-    const fsWatcher = fs.watch(absolutePath, { recursive: true }, (eventType, filename) => {
+    const fsWatcher = createWatcher(absolutePath, options, (eventType, filename) => {
       if (!filename) return;
       const relPath = filename.replace(/\\/g, '/');
       for (const skipDir of SKIP_DIRS) {
@@ -421,68 +457,22 @@ async function watchStateful(absolutePath, options = {}) {
     setInterval(() => {}, 1000 * 60 * 60);
   } catch (err) {
     output.error(`Stateful watch failed: ${err.message}`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 }
 
-async function watchDeep(absolutePath, options = {}) {
+// ── Extracted deep-scan phase (CODE-01 decomposition; verbatim move) ──────────
+async function runDeepScan({ absolutePath, files, scanCount, scoringEngine, dbDir, threshold, slackWebhook, prComments, timestamp }) {
   const { buildOrchestratorAsync } = await import('../agents/index.js');
-  const { ReconAgent } = await import('../agents/recon-agent.js');
-
-  const debounceMs    = options.debounce   || 1500;
-  const threshold     = options.threshold  || null;
-  const slackWebhook  = options.slack      || process.env.PRAXIS_SLACK_WEBHOOK || null;
-  const prComments    = options.prComment  || false;
-  const scoringEngine = new ScoringEngine();
-
-  console.log();
-  output.header('Praxis — Deep Watch Mode');
-  console.log();
-  console.log(chalk.cyan('  Running full agent scans on file changes'));
-  console.log(chalk.gray(`  Debounce: ${debounceMs}ms`));
-  if (threshold)   console.log(chalk.gray(`  Threshold: ${threshold}/100`));
-  if (slackWebhook) console.log(chalk.gray('  Slack:     notifications enabled'));
-  if (prComments)  console.log(chalk.gray('  PR:        inline comments enabled (requires gh CLI)'));
-  console.log(chalk.gray('  Press Ctrl+C to stop'));
-  console.log();
-
-  // Initial recon
-  const reconAgent = new ReconAgent();
-  console.log(chalk.gray('  Running initial recon...'));
-  let recon;
-  try {
-    const reconResults = await reconAgent.analyze({ rootPath: absolutePath });
-    recon = Array.isArray(reconResults) ? {} : reconResults;
-  } catch { recon = {}; }
-  console.log(chalk.gray('  Recon complete. Watching...\n'));
-
-  let pendingFiles = new Set();
-  let debounceTimer = null;
-  let scanCount = 0;
-
-  const dbDir = path.join(absolutePath, WATCH_DB_DIR);
   const dbFile = path.join(dbDir, WATCH_DB_FILE);
-
-  const processChanges = async () => {
-    const files = [...pendingFiles];
-    pendingFiles.clear();
-    if (files.length === 0) return;
-
-    scanCount++;
-    const timestamp = new Date().toLocaleTimeString();
-    console.log(chalk.gray(`  [${timestamp}] ${files.length} file(s) changed — deep scanning...`));
-
     try {
       const orchestrator = await buildOrchestratorAsync(absolutePath, { quiet: true });
-      const context = {
-        rootPath: absolutePath,
-        files,
+      const { findings } = await orchestrator.runAll(absolutePath, {
+        quiet: true,
         changedFiles: files,
-        recon,
-        options: { incremental: true },
-      };
-
-      const findings = await orchestrator.run(context);
+        incremental: true,
+      });
       const scoreResult = scoringEngine.compute(findings);
 
       // Persist results
@@ -545,10 +535,56 @@ async function watchDeep(absolutePath, options = {}) {
     } catch (err) {
       console.log(chalk.red(`  [${timestamp}] Scan error: ${err.message}\n`));
     }
+}
+
+async function watchDeep(absolutePath, options = {}) {
+  const { ReconAgent } = await import('../agents/recon-agent.js');
+
+  const debounceMs    = Number(options.debounce) > 0 ? Number(options.debounce) : 1500;
+  const threshold     = Number(options.threshold) > 0 ? Number(options.threshold) : null;
+  const slackWebhook  = (typeof options.slack === 'string' ? options.slack : null) || process.env.PRAXIS_SLACK_WEBHOOK || null;
+  const prComments    = Boolean(options.prComment);
+  const scoringEngine = new ScoringEngine();
+
+  console.log();
+  output.header('Praxis — Deep Watch Mode');
+  console.log();
+  console.log(chalk.cyan('  Running full agent scans on file changes'));
+  console.log(chalk.gray(`  Debounce: ${debounceMs}ms`));
+  if (threshold)   console.log(chalk.gray(`  Threshold: ${threshold}/100`));
+  if (slackWebhook) console.log(chalk.gray('  Slack:     notifications enabled'));
+  if (prComments)  console.log(chalk.gray('  PR:        inline comments enabled (requires gh CLI)'));
+  console.log(chalk.gray('  Press Ctrl+C to stop'));
+  console.log();
+
+  // Initial recon
+  const reconAgent = new ReconAgent();
+  console.log(chalk.gray('  Running initial recon...'));
+  try {
+    await reconAgent.analyze({ rootPath: absolutePath });
+  } catch { /* ignore */ }
+  console.log(chalk.gray('  Recon complete. Watching...\n'));
+
+  let pendingFiles = new Set();
+  let debounceTimer = null;
+  let scanCount = 0;
+
+  const dbDir = path.join(absolutePath, WATCH_DB_DIR);
+
+  const processChanges = async () => {
+    const files = [...pendingFiles];
+    pendingFiles.clear();
+    if (files.length === 0) return;
+
+    scanCount++;
+    const timestamp = new Date().toLocaleTimeString();
+    console.log(chalk.gray(`  [${timestamp}] ${files.length} file(s) changed — deep scanning...`));
+
+    await runDeepScan({ absolutePath, files, scanCount, scoringEngine, dbDir, threshold, slackWebhook, prComments, timestamp });
   };
 
   try {
-    const watcher = fs.watch(absolutePath, { recursive: true }, (eventType, filename) => {
+    const watcher = createWatcher(absolutePath, options, (eventType, filename) => {
       if (!filename) return;
 
       // Skip non-scannable
@@ -578,7 +614,8 @@ async function watchDeep(absolutePath, options = {}) {
     setInterval(() => {}, 1000 * 60 * 60);
   } catch (err) {
     output.error(`Watch failed: ${err.message}`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 }
 
@@ -641,7 +678,7 @@ async function postSlackAlert(webhookUrl, findings, scoreResult, rootPath) {
 async function postPRComments(findings, rootPath) {
   // Check if gh is available
   try {
-    execFileSync('gh', ['--version'], { stdio: 'pipe' });
+    execFileSafe('gh', ['--version'], { stdio: 'pipe' });
   } catch {
     console.log(chalk.gray('  [PR] gh CLI not found — skipping PR comments'));
     return;
@@ -650,7 +687,7 @@ async function postPRComments(findings, rootPath) {
   // Get current PR number
   let prNumber;
   try {
-    const prJson = execFileSync('gh', ['pr', 'view', '--json', 'number'], {
+    const prJson = execFileSafe('gh', ['pr', 'view', '--json', 'number'], {
       cwd: rootPath, encoding: 'utf-8', stdio: 'pipe',
     });
     prNumber = JSON.parse(prJson).number;
@@ -661,7 +698,7 @@ async function postPRComments(findings, rootPath) {
   // Get current commit SHA
   let sha;
   try {
-    sha = execFileSync('git', ['rev-parse', 'HEAD'], {
+    sha = execFileSafe('git', ['rev-parse', 'HEAD'], {
       cwd: rootPath, encoding: 'utf-8', stdio: 'pipe',
     }).trim();
   } catch {
@@ -686,7 +723,7 @@ async function postPRComments(findings, rootPath) {
     ].filter(l => l !== undefined).join('\n');
 
     try {
-      execFileSync('gh', [
+      execFileSafe('gh', [
         'api',
         `repos/{owner}/{repo}/pulls/${prNumber}/comments`,
         '--method', 'POST',
@@ -728,8 +765,7 @@ async function scanConfigFiles(files, rootPath) {
 
     // Git blame (best-effort)
     try {
-      const { execFileSync } = await import('child_process');
-      const blame = execFileSync('git', ['log', '-1', '--format=%an (%ar)', '--', filePath], { cwd: rootPath, encoding: 'utf-8', timeout: 5000 }).trim();
+      const blame = execFileSafe('git', ['log', '-1', '--format=%an (%ar)', '--', filePath], { cwd: rootPath, encoding: 'utf-8', timeout: 5000 }).trim();
       if (blame) console.log(chalk.gray(`    Last modified by: ${blame}`));
     } catch { /* not a git repo or git not available */ }
 

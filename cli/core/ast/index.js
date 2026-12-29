@@ -3,20 +3,45 @@
  * =============================
  *
  * Unified export surface for:
- * - ASTParser (fast JavaScript/TypeScript & Python tokenizer and parser)
+ * - ASTParser (Acorn ESTree for JS/TS with custom-parser fallback; custom tokenizer for Python)
  * - ScopeTree (lexical scope tree & symbol resolution)
  * - TaintTracker (source-to-sink dataflow analysis)
  * - GuardrailDetector (AI runtime defense & guardrail detection)
  */
 
-export { ASTParser, Tokenizer, TokenType, NodeType } from './parser.js';
-export { ScopeTree, Scope, ScopeType } from './scope-tree.js';
-export { TaintTracker, UNTRUSTED_SOURCES, SANITIZERS } from './taint-tracker.js';
-export { GuardrailDetector, GUARDRAIL_FRAMEWORKS } from './guardrail-detector.js';
+import { ASTParser, Tokenizer, TokenType, NodeType } from './parser.js';
+import { ScopeTree, Scope, ScopeType } from './scope-tree.js';
+import { TaintTracker, UNTRUSTED_SOURCES, SANITIZERS } from './taint-tracker.js';
+import { GuardrailDetector, GUARDRAIL_FRAMEWORKS } from './guardrail-detector.js';
+import { DataflowAnalyzer } from './dataflow.js';
+import { UNTRUSTED_SOURCE_PATTERNS, SANITIZER_PATTERNS, untrustedSourceKind, hasUntrustedSource, findSanitizer } from './taint-vocab.js';
+
+export {
+  ASTParser, Tokenizer, TokenType, NodeType,
+  ScopeTree, Scope, ScopeType,
+  TaintTracker, UNTRUSTED_SOURCES, SANITIZERS,
+  GuardrailDetector, GUARDRAIL_FRAMEWORKS,
+  DataflowAnalyzer,
+  UNTRUSTED_SOURCE_PATTERNS, SANITIZER_PATTERNS, untrustedSourceKind, hasUntrustedSource, findSanitizer,
+};
 
 export default {
-  ASTParser: import('./parser.js').then(m => m.ASTParser),
-  ScopeTree: import('./scope-tree.js').then(m => m.ScopeTree),
-  TaintTracker: import('./taint-tracker.js').then(m => m.TaintTracker),
-  GuardrailDetector: import('./guardrail-detector.js').then(m => m.GuardrailDetector),
+  ASTParser,
+  Tokenizer,
+  TokenType,
+  NodeType,
+  ScopeTree,
+  Scope,
+  ScopeType,
+  TaintTracker,
+  UNTRUSTED_SOURCES,
+  SANITIZERS,
+  GuardrailDetector,
+  GUARDRAIL_FRAMEWORKS,
+  DataflowAnalyzer,
+  UNTRUSTED_SOURCE_PATTERNS,
+  SANITIZER_PATTERNS,
+  untrustedSourceKind,
+  hasUntrustedSource,
+  findSanitizer,
 };

@@ -21,15 +21,24 @@ import path from 'path';
 
 const HISTORY_FILE = path.join('.praxis', 'history.json');
 
+function resolveHistoryLocation(rootPath = process.cwd(), options = {}) {
+  if (options && options.stateDir) {
+    const dir = path.resolve(options.stateDir);
+    return { dir, file: path.join(dir, 'history.json') };
+  }
+  const root = typeof rootPath === 'string' && rootPath.length > 0 ? rootPath : process.cwd();
+  return { dir: path.join(root, '.praxis'), file: path.join(root, HISTORY_FILE) };
+}
+
 /**
  * Reads the score history for a project.
  * @returns {{points: object[], unreadable: number, error: string|null}}
  */
-export function readScoreHistory(rootPath = process.cwd()) {
-  const root = typeof rootPath === 'string' && rootPath.length > 0 ? rootPath : process.cwd();
+export function readScoreHistory(rootPath = process.cwd(), options = {}) {
+  const { file } = resolveHistoryLocation(rootPath, options);
   let raw;
   try {
-    raw = fs.readFileSync(path.join(root, HISTORY_FILE), 'utf8');
+    raw = fs.readFileSync(file, 'utf8');
   } catch (err) {
     return { points: [], unreadable: 0, error: err.code === 'ENOENT' ? null : err.message };
   }
@@ -115,5 +124,80 @@ export function summarizeHistory(points = [], current = null) {
     isBaseline: measurementCount <= 1 && !current,
     needsMoreData: measurementCount >= 1 && measurementCount < 3,
     spanDays,
+  };
+}
+
+/**
+ * Append a scan score snapshot to history (best-effort, capped at 100 entries).
+ */
+export function appendScoreHistory(rootPath, scoreResult, suppressions = null, options = {}) {
+  const { dir: historyDir, file: historyFile } = resolveHistoryLocation(rootPath, options);
+
+  try {
+    if (!fs.existsSync(historyDir)) {
+      fs.mkdirSync(historyDir, { recursive: true });
+    }
+
+    let history = [];
+    if (fs.existsSync(historyFile)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(historyFile, 'utf-8'));
+        if (Array.isArray(parsed)) history = parsed;
+      } catch { history = []; }
+    }
+
+    const entry = {
+      timestamp: new Date().toISOString(),
+      score: scoreResult.score,
+      grade: scoreResult.grade.letter,
+      totalFindings: scoreResult.totalFindings,
+      totalDepVulns: scoreResult.totalDepVulns,
+      categoryScores: Object.fromEntries(
+        Object.entries(scoreResult.categories).map(([k, v]) => [k, {
+          deduction: v.deduction,
+          counts: v.counts,
+        }])
+      ),
+    };
+    if (suppressions) entry.suppressions = suppressions;
+    history.push(entry);
+
+    if (history.length > 100) history = history.slice(-100);
+    fs.writeFileSync(historyFile, JSON.stringify(history, null, 2));
+  } catch {
+    // Best-effort persistence: never fail a scan on history I/O errors
+  }
+}
+
+/**
+ * Load raw history entries array (empty array on missing/corrupt file).
+ */
+export function loadRawHistory(rootPath, options = {}) {
+  try {
+    const { file: historyFile } = resolveHistoryLocation(rootPath, options);
+    if (fs.existsSync(historyFile)) {
+      const parsed = JSON.parse(fs.readFileSync(historyFile, 'utf-8'));
+      return Array.isArray(parsed) ? parsed : [];
+    }
+  } catch { /* ignore */ }
+  return [];
+}
+
+/**
+ * Compute delta between the current score and the previous persisted entry.
+ */
+export function getScoreTrend(rootPath, currentScore, options = {}) {
+  const history = loadRawHistory(rootPath, options);
+  if (history.length < 2) return null;
+
+  const previous = history[history.length - 2];
+  const diff = currentScore - previous.score;
+
+  return {
+    previousScore: previous.score,
+    currentScore,
+    diff,
+    direction: diff > 0 ? 'improved' : diff < 0 ? 'regressed' : 'unchanged',
+    previousDate: previous.timestamp,
   };
 }

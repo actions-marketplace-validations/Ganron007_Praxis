@@ -1,8 +1,8 @@
 {
   "name": "praxis-sec-scan",
-  "version": "9.0.0",
+  "version": "3.0.0",
   "description": "Scan AI agent configuration for prompt injection, MCP and skill risks, missing authentication, and insecure agent settings.",
-  "command": "npx praxis-sec openclaw . --preflight --json",
+  "command": "npx --no-install praxis-sec agents audit . --preflight --json",
   "permissions": [
     "read"
   ],

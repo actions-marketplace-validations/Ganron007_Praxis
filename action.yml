@@ -27,7 +27,7 @@ inputs:
     required: false
     default: 'true'
   deep:
-    description: 'Enable AI deep analysis (requires ANTHROPIC_API_KEY, OPENAI_API_KEY, or GOOGLE_AI_API_KEY)'
+    description: 'Enable AI deep analysis (requires ANTHROPIC_API_KEY, OPENAI_API_KEY, or GOOGLE_API_KEY)'
     required: false
     default: 'false'
   deps:
@@ -50,10 +50,22 @@ inputs:
     description: 'Severity floor that even an accepted baseline cannot suppress'
     required: false
     default: ''
+  min-tier:
+    description: 'Only gate (fail-on / always-fail-on) on findings at this evidence tier or above: proven, heuristic, advisory (default: advisory)'
+    required: false
+    default: ''
   comment:
     description: 'Post scan summary as PR comment'
     required: false
     default: 'true'
+  inline-suggestions:
+    description: 'Post inline PR suggestion blocks for high-confidence autofix findings on in-diff lines'
+    required: false
+    default: 'true'
+  inline-suggestion-rules:
+    description: 'Optional comma-separated allowlist of rule ids eligible for inline suggestions (default: all deterministic autofix rules)'
+    required: false
+    default: ''
   token:
     description: 'GitHub token for PR comments and SARIF upload (default: github.token)'
     required: false
@@ -89,7 +101,7 @@ runs:
   using: 'composite'
   steps:
     - name: Setup Node.js
-      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: '24'
 
@@ -109,6 +121,7 @@ runs:
         PRAXIS_INPUT_THRESHOLD: ${{ inputs.threshold }}
         PRAXIS_INPUT_FAIL_ON: ${{ inputs.fail-on }}
         PRAXIS_INPUT_ALWAYS_FAIL_ON: ${{ inputs.always-fail-on }}
+        PRAXIS_INPUT_MIN_TIER: ${{ inputs.min-tier }}
         PRAXIS_INPUT_SARIF: ${{ inputs.sarif }}
         PRAXIS_INPUT_DEEP: ${{ inputs.deep }}
         PRAXIS_INPUT_DEPS: ${{ inputs.deps }}
@@ -116,6 +129,8 @@ runs:
         PRAXIS_INPUT_NET_NEW: ${{ inputs.net-new }}
         PRAXIS_INPUT_FAIL_ON_NEW: ${{ inputs.fail-on-new }}
         PRAXIS_INPUT_COMMENT: ${{ inputs.comment }}
+        PRAXIS_INPUT_INLINE_SUGGESTIONS: ${{ inputs.inline-suggestions }}
+        PRAXIS_INPUT_INLINE_SUGGESTION_RULES: ${{ inputs.inline-suggestion-rules }}
         PRAXIS_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PRAXIS_PR_NUMBER: ${{ github.event.pull_request.number }}
         GH_TOKEN: ${{ inputs.token }}
@@ -123,7 +138,7 @@ runs:
 
     - name: Upload SARIF to GitHub Code Scanning
       if: inputs.sarif == 'true' && steps.scan.outputs.sarif-file != ''
-      uses: github/codeql-action/upload-sarif@37f2634a92ba38a0926ef79a0748ac8ae7d95ab2 # v4.37.8
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
       with:
         sarif_file: ${{ steps.scan.outputs.sarif-file }}
         category: praxis

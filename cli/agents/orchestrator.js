@@ -15,10 +15,12 @@
  *   const results = await orchestrator.runAll(rootPath, options);
  */
 
+import { logSwallowed } from '../core/errors.js';
 import path from 'path';
 import ora from 'ora';
 import chalk from 'chalk';
 import { normalizeFindingPaths } from '../core/paths.js';
+import { deduplicateFindings } from './base-agent.js';
 import { ReconAgent } from './recon-agent.js';
 import { VerifierAgent } from './verifier-agent.js';
 import { DeepAnalyzer } from './deep-analyzer.js';
@@ -64,16 +66,38 @@ export class Orchestrator {
    * Run a single agent with a timeout.
    */
   async runAgent(agent, context, timeout) {
+    // PERF-01: an agent may declare a longer budget (agent.timeoutMs, e.g.
+    // GitHistoryScanner's 60s) — the granted budget is raised, never lowered,
+    // relative to the caller's timeout. Each agent receives its own
+    // AbortSignal (chained to any caller-supplied context.signal) so a
+    // timeout kills cooperative children immediately instead of orphaning
+    // them behind a lost Promise.race.
+    const budget = Math.max(timeout || DEFAULT_TIMEOUT, agent.timeoutMs || 0);
+    const controller = new AbortController();
+    const parentSignal = context?.signal || null;
+    let onParentAbort = null;
+    if (parentSignal) {
+      if (parentSignal.aborted) controller.abort();
+      else {
+        onParentAbort = () => controller.abort();
+        parentSignal.addEventListener?.('abort', onParentAbort, { once: true });
+      }
+    }
+    const agentContext = { ...context, signal: controller.signal };
     let timer;
     try {
       return await Promise.race([
-        Promise.resolve().then(() => agent.analyze(context)),
+        Promise.resolve().then(() => agent.analyze(agentContext)),
         new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`timed out after ${timeout / 1000}s`)), timeout);
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new Error(`timed out after ${budget / 1000}s`));
+          }, budget);
         }),
       ]);
     } finally {
       clearTimeout(timer);
+      if (onParentAbort) parentSignal.removeEventListener?.('abort', onParentAbort);
     }
   }
 
@@ -96,7 +120,9 @@ export class Orchestrator {
     if (reconSpinner) reconSpinner.succeed(chalk.green('Attack surface mapped'));
 
     // ── 2. Discover files once (shared across agents) ─────────────────────────
-    const files = await this.reconAgent.discoverFiles(absolutePath);
+    const files = await this.reconAgent.discoverFiles(absolutePath, ['**/*'], {
+      includeTests: options.includeTests !== false && !options.excludeTests,
+    });
 
     // ── 3. Filter agents if specific ones requested ───────────────────────────
     let agentsToRun = this.agents;
@@ -132,14 +158,21 @@ export class Orchestrator {
       color: 'cyan'
     }).start();
 
-    // Filter agents by framework relevance (shouldRun check)
+    // Filter agents by framework relevance (shouldRun check). Skipped agents
+    // are surfaced by name in the result — a scan must never silently imply
+    // that all 28 agents ran when some were gated off for this target profile.
+    const skippedAgentList = [];
     const relevantAgents = agentsToRun.filter(a => {
-      if (typeof a.shouldRun === 'function') {
-        return a.shouldRun(recon);
+      const runs = typeof a.shouldRun === 'function' ? a.shouldRun(recon) : true;
+      if (!runs) {
+        skippedAgentList.push({
+          agent: a.name,
+          reason: 'shouldRun() returned false for this target profile',
+        });
       }
-      return true;
+      return runs;
     });
-    const skippedAgents = agentsToRun.length - relevantAgents.length;
+    const skippedAgents = skippedAgentList.length;
 
     for (let i = 0; i < relevantAgents.length; i += concurrency) {
       const chunk = relevantAgents.slice(i, i + concurrency);
@@ -153,6 +186,11 @@ export class Orchestrator {
 
         if (result.status === 'fulfilled') {
           const findings = result.value;
+          // Stamp provenance so reports/UI can separate findings per source
+          // instead of one undifferentiated pool.
+          for (const f of findings) {
+            if (f && typeof f === 'object' && !f.source) f.source = agent.name;
+          }
           agentResults.push({
             agent: agent.name,
             category: agent.category,
@@ -174,7 +212,7 @@ export class Orchestrator {
                 total: relevantAgents.length,
                 findingCount: findings.length,
               });
-            } catch { /* a progress listener must never break a scan */ }
+            } catch (err) { logSwallowed(err, 'orchestrator:progress'); /* a progress listener must never break a scan */ }
           }
         } else {
           agentResults.push({
@@ -184,6 +222,18 @@ export class Orchestrator {
             success: false,
             error: result.reason.message,
           });
+          if (typeof options.onProgress === 'function') {
+            try {
+              options.onProgress({
+                agent: agent.name,
+                category: agent.category,
+                done: agentResults.length,
+                total: relevantAgents.length,
+                findingCount: 0,
+                success: false,
+              });
+            } catch (err) { logSwallowed(err, 'orchestrator:progress'); /* a progress listener must never break a scan */ }
+          }
         }
       }
     }
@@ -229,7 +279,10 @@ export class Orchestrator {
     // ── 7. Second-pass verification (confirms or downgrades findings) ───────
     if (!options.skipVerifier) {
       const verifySpinner = quiet ? null : ora({ text: 'Verifying findings...', color: 'cyan' }).start();
-      allFindings = this.verifierAgent.verify(allFindings, options);
+      allFindings = this.verifierAgent.verify(allFindings, {
+        ...options,
+        verifyMedium: options.verifyMedium !== false,
+      });
       const verified = allFindings.filter(f => f.verified === true).length;
       const downgraded = allFindings.filter(f => f.verified === false).length;
       if (verifySpinner) {
@@ -240,12 +293,16 @@ export class Orchestrator {
     }
 
     // ── 8. Deep LLM analysis (optional, --deep flag) ───────────────────────
-    if (options.deep) {
+    // --no-ai / ai:false deterministically disables every LLM path, deep included.
+    if (options.deep && options.ai !== false && !options.noAi) {
       const analyzer = DeepAnalyzer.create(absolutePath, {
         local: options.local,
+        provider: options.provider,
+        baseUrl: options.baseUrl,
         model: options.model,
         budgetCents: options.budget ?? 50,
         verbose: options.verbose,
+        cache: options.llmCache || null,
       });
 
       if (analyzer) {
@@ -285,8 +342,25 @@ export class Orchestrator {
     try {
       const { runGovernanceAudits } = await import('./governance-audits.js');
       const governance = runGovernanceAudits({ rootPath: absolutePath, files, findings: allFindings });
+      for (const f of governance) {
+        if (f && typeof f === 'object' && !f.source) f.source = 'Governance Audits';
+      }
       allFindings = allFindings.concat(governance);
-    } catch { /* governance audits are additive — never break a scan */ }
+    } catch (err) { logSwallowed(err, 'orchestrator:governance'); /* governance audits are additive — never break a scan */ }
+
+    // ── 9.6 Evidence-tier stamping (ENG-03) ─────────────────────────────────
+    // Every finding carries a canonical tier. Producers stamp explicitly
+    // where they can (proven: dataflow/binary/structural/secrets;
+    // advisory: governance absence audits); here we stamp the remainder:
+    // VerifierAgent-confirmed → proven, governance → advisory, else the
+    // heuristic default.
+    for (const f of allFindings) {
+      if (f.evidenceTier) continue;
+      if (f.verified === true) f.evidenceTier = 'proven';
+      else if (f.source === 'Governance Audits' || f.rule === 'NO_HUMAN_OVERSIGHT' || f.rule === 'NO_OBSERVABILITY') f.evidenceTier = 'advisory';
+      else if (f.source === 'Secret Scanner') f.evidenceTier = 'proven';
+      else f.evidenceTier = 'heuristic';
+    }
 
     // ── 10. Sort by severity ──────────────────────────────────────────────────
     const sevOrder = { critical: 0, high: 1, medium: 2, low: 3 };
@@ -308,7 +382,7 @@ export class Orchestrator {
     // paths, so no write is redirected by this.
     normalizeFindingPaths(allFindings, absolutePath);
 
-    return { recon, findings: allFindings, agentResults };
+    return { recon, findings: allFindings, agentResults, skippedAgents: skippedAgentList };
   }
 
   /**
@@ -359,16 +433,10 @@ export class Orchestrator {
   }
 
   /**
-   * Remove duplicate findings (same file + line + rule).
+   * Remove duplicate findings (same file + line + CWE/rule family — DES-06).
    */
   deduplicate(findings) {
-    const seen = new Set();
-    return findings.filter(f => {
-      const key = `${f.file}:${f.line}:${f.rule}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
+    return deduplicateFindings(findings);
   }
 }
 

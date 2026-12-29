@@ -18,7 +18,8 @@
 import fs from 'fs';
 import path from 'path';
 import fg from '../core/glob.js';
-import { SKIP_DIRS, SKIP_EXTENSIONS, SKIP_FILENAMES, MAX_FILE_SIZE, MAX_SCAN_FILES, loadGitignorePatterns } from '../utils/patterns.js';
+import { SKIP_DIRS, SKIP_EXTENSIONS, SKIP_FILENAMES, TEST_FILE_PATTERNS, MAX_FILE_SIZE, MAX_SCAN_FILES, loadGitignorePatterns } from '../utils/patterns.js';
+import { isPraxisIgnored } from '../core/scanner.js';
 
 // =============================================================================
 // RULE-TABLE SUPPRESSION
@@ -75,8 +76,148 @@ export function ruleTableLineMask(lines) {
 }
 
 // =============================================================================
+// CANONICAL SCHEMA (CODE-06 / DES-05)
+// =============================================================================
+
+/** Canonical severity values for rules and findings. */
+export const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
+
+/**
+ * Canonical evidence tiers (ENG-03): how the finding was established.
+ * `proven` — binary/opcode parsing, AST/dataflow taint, structural
+ * manifest/IaC checks, verified secrets/CVEs, VerifierAgent-confirmed.
+ * `heuristic` — regex/window pattern match without confirmation (the
+ * default for scanFileWithPatterns).
+ * `advisory` — LLM review/swarm judgement and repo-level governance
+ * absence findings.
+ */
+export const EVIDENCE_TIERS = ['proven', 'heuristic', 'advisory'];
+
+/**
+ * Deduplicate findings at merge points (DES-06): same file + line + CWE
+ * (falling back to rule id when no CWE) collapses to one finding — the
+ * highest severity, then highest confidence, then first seen. This stops
+ * agent-vs-scanner and agent-vs-LLM-review duplicates of the same issue
+ * under different rule IDs from inflating scores and counts.
+ */
+export function deduplicateFindings(findings) {
+  const SEV_RANK = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
+  const CONF_RANK = { high: 2, medium: 1, low: 0 };
+  const TIER_RANK = { proven: 2, heuristic: 1, advisory: 0 };
+  const byKey = new Map();
+  for (const f of findings) {
+    const family = f.cwe ? String(f.cwe).toUpperCase() : f.rule;
+    const key = `${f.file}:${f.line}:${family}`;
+    const prev = byKey.get(key);
+    if (!prev) { byKey.set(key, f); continue; }
+    const sev = SEV_RANK[f.severity] ?? 2;
+    const prevSev = SEV_RANK[prev.severity] ?? 2;
+    const better = sev > prevSev
+      || (sev === prevSev && (CONF_RANK[f.confidence] ?? 1) > (CONF_RANK[prev.confidence] ?? 1))
+      || (sev === prevSev && (CONF_RANK[f.confidence] ?? 1) === (CONF_RANK[prev.confidence] ?? 1)
+        && (TIER_RANK[f.evidenceTier] ?? 1) > (TIER_RANK[prev.evidenceTier] ?? 1));
+    if (better) byKey.set(key, f);
+  }
+  return [...byKey.values()];
+}
+
+/** Canonical scoring categories (DES-05) — the 8 `ScoringEngine` buckets. */
+export const CANONICAL_CATEGORIES = ['secrets', 'injection', 'deps', 'auth', 'config', 'supply-chain', 'api', 'llm'];
+
+/**
+ * Legal non-canonical finding categories and their scoring resolution.
+ * `null` means "recognized but unscored" (recon metadata). Anything outside
+ * CANONICAL_CATEGORIES ∪ these keys is rejected by createFinding /
+ * ScoringEngine.resolveCategory instead of silently misrouting.
+ */
+export const CATEGORY_ALIASES = {
+  'secret': 'secrets',
+  'vulnerability': 'injection',
+  'ssrf': 'injection',        // OWASP 2025: SSRF merged into A01 Broken Access Control
+  'history': 'secrets',
+  'cicd': 'config',
+  'mobile': 'injection',
+  'privacy': 'config',
+  'mcp': 'llm',
+  'agentic': 'llm',
+  'rag': 'llm',
+  'vibe': 'injection',        // Vibe coding findings → Code Vulnerabilities
+  'exception': 'injection',   // OWASP A10:2025 — Mishandling of Exceptional Conditions
+  'agent-config': 'llm',      // Agent config security → AI/LLM category
+  'agentic-security': 'llm',  // Agent telemetry/behavior security → AI/LLM category
+  'memory-poisoning': 'llm',  // Memory poisoning → AI/LLM category
+  'legal': 'config',          // Legal/IP risk → configuration/compliance bucket (was silent injection default)
+  'recon': null,              // skip recon findings
+};
+
+/** Every category string a finding may legally carry. */
+export const LEGAL_FINDING_CATEGORIES = [...CANONICAL_CATEGORIES, ...Object.keys(CATEGORY_ALIASES)];
+
+/** Canonical standards-tag shapes for `finding.owasp` / rule `owasp`. */
+export const OWASP_TAG_RE = /^(A\d{2}(:\d{4})?|LLM\d{2}(:\d{4})?|ASI-?\d{2}|M\d{1,2}|CICD-SEC-\d+)$/;
+
+/** Canonicalize a standards tag (`ASI-01` → `ASI01`); null passes through. */
+export function normalizeOwaspTag(value) {
+  if (value === null || value === undefined) return null;
+  return String(value).trim().replace(/^ASI-(\d)/i, 'ASI$1');
+}
+
+/**
+ * Validate one canonical rule record:
+ * { rule: string, title: string, regex: RegExp, severity?, ... }.
+ * Throws TypeError on any legacy variant (`pattern` field, string regex,
+ * missing rule/title) so schema drift fails loudly in tests instead of
+ * silently dropping a rule family at runtime.
+ */
+export function validateRuleRecord(entry, where = 'rule table') {
+  const label = entry?.rule || entry?.title || '(unnamed)';
+  if (!entry || typeof entry !== 'object') {
+    throw new TypeError(`Non-canonical rule record in ${where}: expected object, got ${typeof entry}`);
+  }
+  if (typeof entry.rule !== 'string' || entry.rule.trim() === '') {
+    throw new TypeError(`Non-canonical rule record in ${where}: "rule" must be a non-empty string (got ${JSON.stringify(entry.rule)})`);
+  }
+  if (typeof entry.title !== 'string' || entry.title.trim() === '') {
+    throw new TypeError(`Non-canonical rule record ${label} in ${where}: "title" must be a non-empty string`);
+  }
+  if (!(entry.regex instanceof RegExp)) {
+    throw new TypeError(`Non-canonical rule record ${label} in ${where}: "regex" must be a RegExp instance (legacy "pattern" field or string regex?)`);
+  }
+  if (entry.severity !== undefined && !SEVERITIES.includes(entry.severity)) {
+    throw new TypeError(`Non-canonical rule record ${label} in ${where}: invalid severity ${JSON.stringify(entry.severity)} (expected one of ${SEVERITIES.join('|')})`);
+  }
+  if (entry.owasp !== undefined && entry.owasp !== null && !OWASP_TAG_RE.test(String(entry.owasp))) {
+    throw new TypeError(`Non-canonical rule record ${label} in ${where}: invalid owasp tag ${JSON.stringify(entry.owasp)}`);
+  }
+  if (entry.cwe !== undefined && entry.cwe !== null && !/^CWE-\d+$/i.test(String(entry.cwe))) {
+    throw new TypeError(`Non-canonical rule record ${label} in ${where}: invalid cwe ${JSON.stringify(entry.cwe)} (expected CWE-<number>)`);
+  }
+  return entry;
+}
+
+// =============================================================================
 // FINDING FACTORY
 // =============================================================================
+
+/**
+ * Size-capped file read for callers that are not BaseAgent subclasses
+ * (DES-08): returns null on unreadable or >MAX_FILE_SIZE files.
+ */
+export function readFileCapped(filePath) {
+  try {
+    if (fs.statSync(filePath).size > MAX_FILE_SIZE) return null;
+    return fs.readFileSync(filePath, 'utf-8');
+  } catch {
+    return null;
+  }
+}
+
+/** JSON variant of readFileCapped: parsed value, or null on any failure. */
+export function readJsonCapped(filePath) {
+  const raw = readFileCapped(filePath);
+  if (raw === null) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
 
 /**
  * Create a standardized finding object.
@@ -96,7 +237,33 @@ export function createFinding({
   owasp = null,
   eaa = null,
   fix = null,
+  evidenceTier = 'heuristic',
 }) {
+  if (!SEVERITIES.includes(severity)) {
+    throw new TypeError(`createFinding: invalid severity ${JSON.stringify(severity)} (expected one of ${SEVERITIES.join('|')})`);
+  }
+  if (!EVIDENCE_TIERS.includes(evidenceTier)) {
+    throw new TypeError(`createFinding (${rule}): invalid evidenceTier ${JSON.stringify(evidenceTier)} (expected one of ${EVIDENCE_TIERS.join('|')})`);
+  }
+  if (typeof rule !== 'string' || rule.trim() === '') {
+    throw new TypeError('createFinding: "rule" must be a non-empty string');
+  }
+  if (typeof title !== 'string' || title.trim() === '') {
+    throw new TypeError(`createFinding (${rule}): "title" must be a non-empty string`);
+  }
+  if (typeof matched !== 'string') {
+    throw new TypeError(`createFinding (${rule}): "matched" must be a string (use matched:, not snippet:)`);
+  }
+  if (!LEGAL_FINDING_CATEGORIES.includes(category)) {
+    throw new TypeError(`createFinding (${rule}): unknown category ${JSON.stringify(category)} (expected one of ${LEGAL_FINDING_CATEGORIES.join('|')})`);
+  }
+  const normalizedOwasp = normalizeOwaspTag(owasp);
+  if (normalizedOwasp !== null && !OWASP_TAG_RE.test(normalizedOwasp)) {
+    throw new TypeError(`createFinding (${rule}): invalid owasp tag ${JSON.stringify(owasp)} (expected A##[:year], LLM##[:year], ASI##, M#, or CICD-SEC-#)`);
+  }
+  if (cwe !== null && cwe !== undefined && !/^CWE-\d+$/i.test(String(cwe))) {
+    throw new TypeError(`createFinding (${rule}): invalid cwe ${JSON.stringify(cwe)} (expected CWE-<number>)`);
+  }
   return {
     file,
     line,
@@ -109,9 +276,10 @@ export function createFinding({
     matched,
     confidence,
     cwe,
-    owasp,
+    owasp: normalizedOwasp,
     ...(eaa ? { eaa } : {}),
     fix,
+    evidenceTier,
   };
 }
 
@@ -138,7 +306,7 @@ export class BaseAgent {
    * @param {object} context — { rootPath, files, recon, options }
    * @returns {Promise<object[]>} — Array of finding objects
    */
-  async analyze(context) {
+  async analyze(_context) {
     throw new Error(`${this.name}.analyze() not implemented`);
   }
 
@@ -147,7 +315,7 @@ export class BaseAgent {
    * Override in subclasses to skip irrelevant scans.
    * Default: always run.
    */
-  shouldRun(recon) {
+  shouldRun(_recon) {
     return true;
   }
 
@@ -157,7 +325,8 @@ export class BaseAgent {
    * Discover all scannable files in a directory.
    * Respects SKIP_DIRS, SKIP_EXTENSIONS, and MAX_FILE_SIZE.
    */
-  async discoverFiles(rootPath, extraGlobs = ['**/*']) {
+  async discoverFiles(rootPath, extraGlobs = ['**/*'], options = {}) {
+    const includeTests = options.includeTests !== false;
     const globIgnore = Array.from(SKIP_DIRS).map(dir => `**/${dir}/**`);
 
     // Respect .gitignore patterns
@@ -191,6 +360,7 @@ export class BaseAgent {
       const basename = path.basename(file);
       if (SKIP_FILENAMES.has(basename)) return false;
       if (basename.endsWith('.min.js') || basename.endsWith('.min.css')) return false;
+      if (!includeTests && TEST_FILE_PATTERNS.some(p => p.test(file))) return false;
       try {
         // Scanner hardening: refuse symlinks (a hostile repo could link to
         // files outside the workspace) and cap file size.
@@ -231,14 +401,37 @@ export class BaseAgent {
   }
 
   /**
-   * Read a file safely, returning null on failure.
+   * Read a file safely, returning null on failure or when the file exceeds
+   * MAX_FILE_SIZE (DES-08: same size protection as discoverFiles).
    */
   readFile(filePath) {
-    try {
-      return fs.readFileSync(filePath, 'utf-8');
-    } catch {
-      return null;
-    }
+    return readFileCapped(filePath);
+  }
+
+  /** Read and JSON-parse a file (size-capped); null on any failure. */
+  readJson(filePath) {
+    return readJsonCapped(filePath);
+  }
+
+  /**
+   * Apply the uniform discovery protections to a caller-globbed file list
+   * (DES-08): refuse symlinks, cap file size, honor .praxisignore. Agents
+   * with their own glob discovery (agent-config surfaces, endpoint configs)
+   * route results through here instead of scanning raw glob output.
+   */
+  filterProtectedFiles(files, rootPath) {
+    const ignorePatterns = this._loadIgnorePatterns(rootPath);
+    return files.filter(file => {
+      try {
+        const lst = fs.lstatSync(file);
+        if (lst.isSymbolicLink()) return false;
+        if (fs.statSync(file).size > MAX_FILE_SIZE) return false;
+      } catch {
+        return false;
+      }
+      if (ignorePatterns.length && isPraxisIgnored(file, rootPath, ignorePatterns)) return false;
+      return true;
+    });
   }
 
   /**
@@ -273,6 +466,7 @@ export class BaseAgent {
    * Returns findings for every match.
    */
   scanFileWithPatterns(filePath, patterns) {
+    for (const entry of patterns) validateRuleRecord(entry, `${this.name} rule table`);
     const content = this.readFile(filePath);
     if (!content) return [];
 
@@ -284,39 +478,108 @@ export class BaseAgent {
     // stops a self-scan from reporting every rule describing itself.
     const ruleTable = ruleTableLineMask(lines);
 
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (this.isSuppressed(line)) continue;
-      if (ruleTable && ruleTable.has(i)) continue;
+    const isMultilinePattern = (p) =>
+      Boolean(p.multiline || p.regex?.dotAll || /\\n|\[\\s\\S\]|\\r/.test(p.regex?.source || ''));
 
-      for (const p of patterns) {
-        p.regex.lastIndex = 0;
+    const ext = path.extname(filePath).toLowerCase();
+    const supportsFile = (p) => {
+      if (!Array.isArray(p.languages) || p.languages.length === 0) return true;
+      return p.languages.some(l => {
+        const norm = l.startsWith('.') ? l.toLowerCase() : `.${l.toLowerCase()}`;
+        return norm === ext;
+      });
+    };
+
+    const singleLinePatterns = [];
+    const multiLinePatterns = [];
+    for (const p of patterns) {
+      if (!supportsFile(p)) continue;
+      if (isMultilinePattern(p)) multiLinePatterns.push(p);
+      else singleLinePatterns.push(p);
+    }
+
+    const isCommentLine = (l) => /^\s*(?:\/\/|#|\*|\/\*|\*\/|"""|''')/.test(l || '');
+
+    if (singleLinePatterns.length > 0) {
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (this.isSuppressed(line)) continue;
+        if (ruleTable && ruleTable.has(i)) continue;
+
+        for (const p of singleLinePatterns) {
+          if (p.skipComments && isCommentLine(line)) continue;
+          p.regex.lastIndex = 0;
+          let match;
+          while ((match = p.regex.exec(line)) !== null) {
+            const finding = createFinding({
+              file: filePath,
+              line: i + 1,
+              column: match.index + 1,
+              severity: p.severity || 'medium',
+              category: this.category,
+              rule: p.rule,
+              title: p.title,
+              description: p.description,
+              matched: match[0],
+              confidence: p.confidence || 'high',
+              cwe: p.cwe || null,
+              owasp: p.owasp || null,
+              fix: p.fix || null,
+              evidenceTier: p.evidenceTier || 'heuristic',
+            });
+            // Attach surrounding code context (3 lines before/after)
+            const start = Math.max(0, i - 3);
+            const end = Math.min(lines.length, i + 4);
+            finding.codeContext = lines.slice(start, end).map((l, idx) => ({
+              line: start + idx + 1,
+              text: l,
+              highlight: (start + idx) === i,
+            }));
+            findings.push(finding);
+            if (match[0].length === 0) p.regex.lastIndex++;
+            if (!p.regex.global) break;
+          }
+        }
+      }
+    }
+
+    if (multiLinePatterns.length > 0) {
+      for (const p of multiLinePatterns) {
+        const flags = p.regex.flags.includes('g') ? p.regex.flags : `${p.regex.flags}g`;
+        const scanRe = p.regex.global ? p.regex : new RegExp(p.regex.source, flags);
+        scanRe.lastIndex = 0;
         let match;
-        while ((match = p.regex.exec(line)) !== null) {
-          const finding = createFinding({
-            file: filePath,
-            line: i + 1,
-            column: match.index + 1,
-            severity: p.severity || 'medium',
-            category: this.category,
-            rule: p.rule,
-            title: p.title,
-            description: p.description,
-            matched: match[0],
-            confidence: p.confidence || 'high',
-            cwe: p.cwe || null,
-            owasp: p.owasp || null,
-            fix: p.fix || null,
-          });
-          // Attach surrounding code context (3 lines before/after)
-          const start = Math.max(0, i - 3);
-          const end = Math.min(lines.length, i + 4);
-          finding.codeContext = lines.slice(start, end).map((l, idx) => ({
-            line: start + idx + 1,
-            text: l,
-            highlight: (start + idx) === i,
-          }));
-          findings.push(finding);
+        while ((match = scanRe.exec(content)) !== null) {
+          const lineIdx = content.slice(0, match.index).split('\n').length - 1;
+          const line = lines[lineIdx] || '';
+          if (!this.isSuppressed(line) && !(ruleTable && ruleTable.has(lineIdx)) && !(p.skipComments && isCommentLine(line))) {
+            const lineStart = match.index === 0 ? 0 : content.lastIndexOf('\n', match.index - 1) + 1;
+            const finding = createFinding({
+              file: filePath,
+              line: lineIdx + 1,
+              column: match.index - lineStart + 1,
+              severity: p.severity || 'medium',
+              category: this.category,
+              rule: p.rule,
+              title: p.title,
+              description: p.description,
+              matched: match[0],
+              confidence: p.confidence || 'high',
+              cwe: p.cwe || null,
+              owasp: p.owasp || null,
+              fix: p.fix || null,
+              evidenceTier: p.evidenceTier || 'heuristic',
+            });
+            const start = Math.max(0, lineIdx - 3);
+            const end = Math.min(lines.length, lineIdx + 4);
+            finding.codeContext = lines.slice(start, end).map((l, idx) => ({
+              line: start + idx + 1,
+              text: l,
+              highlight: (start + idx) === lineIdx,
+            }));
+            findings.push(finding);
+          }
+          if (match[0].length === 0) scanRe.lastIndex++;
         }
       }
     }

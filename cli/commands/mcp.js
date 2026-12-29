@@ -7,7 +7,7 @@
  * praxis's security tools directly during conversations.
  *
  * USAGE:
- *   npx praxis-sec mcp       Start the MCP server (stdio transport)
+ *   npx praxis-sec agents serve   Start the MCP server (stdio transport)
  *
  * SETUP (Claude Desktop):
  *   Add to ~/Library/Application Support/Claude/claude_desktop_config.json:
@@ -15,7 +15,7 @@
  *     "mcpServers": {
  *       "praxis": {
  *         "command": "npx",
- *         "args": ["praxis", "mcp"]
+ *         "args": ["praxis", "agents", "serve"]
  *       }
  *     }
  *   }
@@ -27,6 +27,7 @@
  *   scan_repo       - Run a full multi-agent security scan on a repo
  *   get_findings    - Read findings from a saved praxis report file
  *   suppress_finding - Add a praxis-ignore comment to suppress a finding
+ *   explain_and_fix - Analyze a finding's enclosing function & taint context
  *
  * PROTOCOL:
  *   JSON-RPC 2.0 over stdio (MCP spec: https://modelcontextprotocol.io)
@@ -36,15 +37,28 @@ import fs from 'fs';
 import path from 'path';
 import writeFileAtomic from 'write-file-atomic';
 import { displayPath } from '../core/paths.js';
+import { redactFinding, isSecretFinding, maskLineSecrets } from '../core/output/redact.js';
 import { validateDir } from '../core/fs.js';
-import fg from '../core/glob.js';
-import { SECRET_PATTERNS, SKIP_DIRS, SKIP_EXTENSIONS, SKIP_FILENAMES, TEST_FILE_PATTERNS, MAX_FILE_SIZE } from '../utils/patterns.js';
-import { isHighEntropyMatch, isDocumentedSecretExample } from '../utils/entropy.js';
+import { discoverProjectFiles, scanFileSecrets } from '../core/scanner.js';
 import { buildOrchestrator } from '../agents/index.js';
+import { BaseAgent } from '../agents/base-agent.js';
+import { PATTERNS as INJECTION_PATTERNS } from '../agents/injection-tester.js';
+import { PATTERNS as AUTH_PATTERNS } from '../agents/auth-bypass-agent.js';
+import { PATTERNS as MCP_PATTERNS } from '../agents/mcp-security-agent.js';
+import { PATTERNS as AGENTIC_PATTERNS } from '../agents/agentic-security-agent.js';
+import { HERMES_FILE_PATTERNS } from '../agents/hermes-security-agent.js';
+import { PATTERNS as SSRF_PATTERNS } from '../agents/ssrf-prober.js';
+import { STATIC_PATTERNS as LLM_PATTERNS } from '../agents/llm-redteam.js';
+import { PATTERNS as RAG_PATTERNS } from '../agents/rag-security-agent.js';
+import { CLIENT_PATTERNS as SUPABASE_PATTERNS } from '../agents/supabase-rls-agent.js';
+import { PATTERNS as VIBE_PATTERNS } from '../agents/vibe-coding-agent.js';
+import { toolVersion } from '../core/version.js';
 import { ScoringEngine } from '../agents/scoring-engine.js';
 import { autoDetectProvider } from '../providers/llm-provider.js';
 import { DeepAnalyzer } from '../agents/deep-analyzer.js';
 import { ASTParser, ScopeTree, TaintTracker } from '../core/ast/index.js';
+import { AUTOFIX_RULES, findAutofixRule } from '../utils/autofix-rules.js';
+import { LAUNCH_DAY_CHECKLIST, MCP_CHECKLIST_IDS } from '../utils/checklist-data.js';
 
 // =============================================================================
 // MCP TOOL DEFINITIONS
@@ -168,6 +182,7 @@ const TOOLS = [
         file: { type: 'string', description: 'Path to the file containing the finding' },
         line: { type: 'number', description: 'Line number of the finding' },
         rule: { type: 'string', description: 'Rule name or ID' },
+        category: { type: 'string', description: 'Finding category (optional, e.g. secrets); helps snippet redaction context' },
       },
       required: ['file', 'line', 'rule'],
     },
@@ -207,31 +222,22 @@ async function scanSecrets({ path: targetPath, includeTests = false }) {
     summary: results.length === 0
       ? 'No secrets detected.'
       : `Found ${results.reduce((s, r) => s + r.findings.length, 0)} secret(s) across ${results.length} file(s).`,
-    remediation: results.length > 0
+    fix: results.length > 0
       ? 'Move secrets to environment variables. Add .env to .gitignore. Rotate any already-committed credentials.'
       : null,
   };
 }
 
 function getChecklist() {
+  // Canonical source: cli/utils/checklist-data.js (DES-09). MCP emits its
+  // historical 14-item shape/order from the shared records.
+  const byId = new Map(LAUNCH_DAY_CHECKLIST.map(i => [i.id, i]));
   return {
     title: 'Praxis Launch-Day Security Checklist',
-    items: [
-      { id: 1, category: 'Secrets', check: 'No API keys hardcoded in source code', command: 'npx praxis-sec scan .' },
-      { id: 2, category: 'Secrets', check: '.env file is in .gitignore', command: null },
-      { id: 3, category: 'Secrets', check: '.env.example exists with placeholder values', command: 'npx praxis-sec fix' },
-      { id: 4, category: 'Database', check: 'Row Level Security (RLS) enabled on all Supabase tables', command: null },
-      { id: 5, category: 'Database', check: 'Service role key is server-side only (never in frontend)', command: null },
-      { id: 6, category: 'Auth', check: 'Authentication required on all sensitive API routes', command: null },
-      { id: 7, category: 'Auth', check: 'JWT tokens expire within 24 hours', command: null },
-      { id: 8, category: 'Headers', check: 'Security headers configured (CSP, X-Frame-Options, HSTS)', command: 'npx praxis-sec init --headers' },
-      { id: 9, category: 'API', check: 'Rate limiting implemented on auth and AI endpoints', command: null },
-      { id: 10, category: 'API', check: 'Input validation on all API endpoints', command: null },
-      { id: 11, category: 'AI', check: 'Token limits set on all LLM API calls', command: null },
-      { id: 12, category: 'AI', check: 'Budget caps configured in AI provider dashboard', command: null },
-      { id: 13, category: 'CI/CD', check: 'praxis scan runs in CI pipeline', command: null },
-      { id: 14, category: 'CI/CD', check: 'Pre-push hook installed', command: 'npx praxis-sec guard' },
-    ],
+    items: MCP_CHECKLIST_IDS.map((id, idx) => {
+      const item = byId.get(id);
+      return { id: idx + 1, category: item.category, check: item.mcpCheck || item.check, command: item.command };
+    }),
   };
 }
 
@@ -324,7 +330,7 @@ export async function mcpScanRepo({ path: targetPath, agents: agentFilter, llm =
         file:          f.file ? displayPath(f.file, rootPath) : null,
         line:          f.line,
         description:   f.description,
-        remediation:   f.remediation,
+        fix:          f.fix,
         confidence:    f.confidence,
         ...(f.deepAnalysis ? { deepAnalysis: f.deepAnalysis } : {}),
       })),
@@ -386,6 +392,20 @@ export function mcpGetFindings({ reportPath, severity }) {
   };
 }
 
+const CRITICAL_AGENT_PATTERNS = [
+  ...INJECTION_PATTERNS,
+  ...AUTH_PATTERNS,
+  ...MCP_PATTERNS,
+  ...AGENTIC_PATTERNS,
+  ...HERMES_FILE_PATTERNS,
+  ...SSRF_PATTERNS,
+  ...LLM_PATTERNS,
+  ...RAG_PATTERNS,
+  ...SUPABASE_PATTERNS,
+  ...VIBE_PATTERNS,
+].filter(p => p && p.severity === 'critical' && p.regex);
+const criticalPatternChecker = new BaseAgent('SuppressCheck', 'Sync critical pattern checker', 'injection');
+
 export function mcpSuppressFinding({ file, line, reason }) {
   const absPath = path.resolve(file);
 
@@ -414,11 +434,15 @@ export function mcpSuppressFinding({ file, line, reason }) {
     return { alreadySuppressed: true, file: absPath, line, message: 'Line already has a praxis-ignore comment.' };
   }
 
-  // Critical check:
-  const fileFindings = scanFile(absPath);
+  // Critical check across both secret patterns and critical agent pattern rules:
+  const fileFindings = [...scanFile(absPath)];
+  try {
+    fileFindings.push(...criticalPatternChecker.scanFileWithPatterns(absPath, CRITICAL_AGENT_PATTERNS));
+  } catch { /* best effort on agent check; secret check still applies */ }
+
   const criticalFinding = fileFindings.find(f => f.line === line && f.severity === 'critical');
   if (criticalFinding) {
-    return { error: `Cannot suppress critical severity finding: ${criticalFinding.description}` };
+    return { error: `Cannot suppress critical severity finding: ${criticalFinding.description || criticalFinding.title || criticalFinding.rule}` };
   }
 
   const isSlashComment = /\.(js|ts|jsx|tsx|mjs|cjs|java|c|cpp|cs|go|rs|swift|kt)$/i.test(file);
@@ -477,53 +501,74 @@ export function mcpSuppressFinding({ file, line, reason }) {
 // =============================================================================
 
 async function findFiles(rootPath, includeTests) {
-  const globIgnore = Array.from(SKIP_DIRS).map(dir => `**/${dir}/**`);
-  const files = await fg('**/*', { cwd: rootPath, absolute: true, onlyFiles: true, ignore: globIgnore, dot: true });
-
-  return files.filter(file => {
-    const ext = path.extname(file).toLowerCase();
-    if (SKIP_EXTENSIONS.has(ext)) return false;
-    if (SKIP_FILENAMES.has(path.basename(file))) return false;
-    const basename = path.basename(file);
-    if (basename.endsWith('.min.js') || basename.endsWith('.min.css')) return false;
-    if (!includeTests && TEST_FILE_PATTERNS.some(p => p.test(file))) return false;
-    try {
-      return fs.statSync(file).size <= MAX_FILE_SIZE;
-    } catch { return false; }
-  });
+  return discoverProjectFiles(rootPath, { includeTests });
 }
 
 function scanFile(filePath) {
-  const findings = [];
-  try {
-    const content = fs.readFileSync(filePath, 'utf-8');
-    const lines = content.split('\n');
-
-    for (let lineNum = 0; lineNum < lines.length; lineNum++) {
-      const line = lines[lineNum];
-      if (/praxis-ignore/i.test(line)) continue;
-
-      for (const pattern of SECRET_PATTERNS) {
-        pattern.pattern.lastIndex = 0;
-        let match;
-        while ((match = pattern.pattern.exec(line)) !== null) {
-          if (isDocumentedSecretExample(pattern.name, match[0])) continue;
-          if (pattern.requiresEntropyCheck && !isHighEntropyMatch(match[0])) continue;
-          findings.push({
-            line: lineNum + 1,
-            type: pattern.name,
-            severity: pattern.severity,
-            description: pattern.description,
-            fix: 'Move to environment variable. Never commit to source control.',
-          });
-        }
-      }
-    }
-  } catch {}
-  return findings;
+  return scanFileSecrets(filePath, { dedupBy: 'none' });
 }
 
-async function explainAndFix({ file: filePath, line, rule }) {
+function buildFixPreview(filePath, lines, line, rule) {
+  const idx = line - 1;
+  const rawLine = lines[idx] ?? '';
+  const origLine = rawLine.replace(/\r$/, '');
+  const before = lines.slice(Math.max(0, idx - 2), idx).map(l => l.replace(/\r$/, ''));
+  const after = lines.slice(idx + 1, Math.min(lines.length, idx + 3)).map(l => l.replace(/\r$/, ''));
+
+  let matchedRule = rule ? findAutofixRule(rule) : null;
+  if (!matchedRule) {
+    matchedRule = AUTOFIX_RULES.find(r => {
+      const re = new RegExp(r.match.source, r.match.flags.replace('g', ''));
+      return re.test(origLine);
+    }) || null;
+  }
+
+  let fixedLine = origLine;
+  let rationale = null;
+  if (matchedRule) {
+    fixedLine = matchedRule.replace(origLine);
+    rationale = matchedRule.description;
+  } else if (/http:\/\/(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0))/i.test(origLine)) {
+    fixedLine = origLine.replace(/http:\/\/(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0))/gi, 'https://');
+    rationale = 'Enforce TLS (HTTPS) for non-local remote endpoint URLs';
+  }
+
+  const startLine = Math.max(1, line - before.length);
+  const codeWindow = [
+    ...before.map((text, offset) => ({ line: startLine + offset, text })),
+    { line, text: origLine, target: true },
+    ...after.map((text, offset) => ({ line: line + 1 + offset, text })),
+  ];
+
+  if (fixedLine !== origLine) {
+    const rel = displayPath(path.resolve(filePath), process.cwd());
+    const hunkCount = before.length + 1 + after.length;
+    const diffLines = [
+      `--- a/${rel}`,
+      `+++ b/${rel}`,
+      `@@ -${startLine},${hunkCount} +${startLine},${hunkCount} @@`,
+      ...before.map(l => ` ${l}`),
+      `-${origLine}`,
+      `+${fixedLine}`,
+      ...after.map(l => ` ${l}`),
+    ];
+    return {
+      fixAvailable: true,
+      unifiedDiff: diffLines.join('\n'),
+      suggestedFix: rationale,
+      codeWindow,
+    };
+  }
+
+  return {
+    fixAvailable: false,
+    unifiedDiff: null,
+    suggestedFix: null,
+    codeWindow,
+  };
+}
+
+export async function explainAndFix({ file: filePath, line, rule, category }) {
   const abs = path.resolve(filePath);
   if (!fs.existsSync(abs)) {
     return { error: `File does not exist: ${filePath}` };
@@ -532,7 +577,10 @@ async function explainAndFix({ file: filePath, line, rule }) {
   try {
     const content = fs.readFileSync(abs, 'utf-8');
     const lines = content.split('\n');
-    const findingLine = lines[line - 1] || '';
+    if (!Number.isInteger(line) || line < 1 || line > lines.length) {
+      return { error: `Line ${line} is out of range (file has ${lines.length} lines)` };
+    }
+    const findingLine = (lines[line - 1] || '').replace(/\r$/, '');
 
     const parsed = ASTParser.parse(content, filePath);
     const scopeTree = ScopeTree.build(parsed.ast, content);
@@ -543,15 +591,36 @@ async function explainAndFix({ file: filePath, line, rule }) {
       matched: findingLine,
       code: content,
       scopeTree,
+      category: category || null,
     });
 
+    const preview = buildFixPreview(filePath, lines, line, rule);
+    let suggestedFix = preview.suggestedFix;
+    if (!suggestedFix) {
+      if (taint.isSanitized) {
+        suggestedFix = 'Input already passes through a detected sanitizer; verify sanitizer coverage on all code paths before suppressing.';
+      } else if (taint.isStatic) {
+        suggestedFix = 'Value resolves to a static literal/constant in scope; confirm no dynamic concatenation reaches this sink.';
+      } else {
+        suggestedFix = `Remediation required for ${rule || 'this finding'} on line ${line}: validate inputs with an explicit schema or parameterized API and avoid dynamic code/command execution.`;
+      }
+    }
+
+    // Unconditional snippet scrubbing: code windows/diffs embed raw source
+    // lines, which may contain the very secret being explained.
+    const safeCodeWindow = (preview.codeWindow || []).map(e => ({ ...e, text: maskLineSecrets(e.text, null) }));
+    const safeDiff = preview.unifiedDiff ? maskLineSecrets(preview.unifiedDiff, null) : preview.unifiedDiff;
     return {
       file: filePath,
       line,
       rule,
+      category: category || (isSecretFinding({ rule }) ? 'secrets' : null),
       enclosingFunction: encFn ? encFn.name : '(top-level)',
       taintAnalysis: taint,
-      suggestedFix: 'Replace unsanitized variable interpolation with parameterized inputs or schema validation.',
+      fixAvailable: preview.fixAvailable,
+      unifiedDiff: safeDiff,
+      codeWindow: safeCodeWindow,
+      suggestedFix,
       isSanitized: taint.isSanitized,
       isStatic: taint.isStatic,
     };
@@ -564,13 +633,86 @@ async function explainAndFix({ file: filePath, line, rule }) {
 // MCP STDIO SERVER
 // =============================================================================
 
+// Tool results cross into the calling agent's transcript/logs, so they must
+// uphold the same secret-redaction invariant as CLI reports: raw matched
+// secret values never leave the process. Walks the result; objects carrying
+// a `matched` field go through the central redactFinding, and code-bearing
+// string fields under a secret-rule context go through maskLineSecrets
+// (the same line masker the HTML/terminal renderers use).
+function scrubSecretTokens(text) {
+  return maskLineSecrets(String(text), null);
+}
+
+function redactMcpResult(value, secretCtx = false) {
+  if (Array.isArray(value)) return value.map((v) => redactMcpResult(v, secretCtx));
+  if (value && typeof value === 'object') {
+    const ctx = secretCtx || isSecretFinding(value);
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (ctx && typeof v === 'string' && ['codeWindow', 'unifiedDiff', 'snippet', 'code', 'originalLine', 'text'].includes(k)) {
+        out[k] = scrubSecretTokens(v);
+      } else {
+        out[k] = redactMcpResult(v, ctx);
+      }
+    }
+    if (typeof out.matched === 'string') {
+      const redacted = redactFinding(out);
+      out.matched = redacted.matched;
+      if (Array.isArray(out.codeContext)) out.codeContext = redacted.codeContext;
+    }
+    return out;
+  }
+  return value;
+}
+
 export async function mcpCommand() {
   // MCP uses JSON-RPC 2.0 over stdio
   process.stdin.setEncoding('utf-8');
 
   let buffer = '';
+  let queue = Promise.resolve();
 
-  process.stdin.on('data', async (chunk) => {
+  const processLine = async (line) => {
+    if (!line.trim()) return;
+    let request;
+    try {
+      request = JSON.parse(line);
+    } catch (err) {
+      const errorResponse = {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: 'Parse error', data: err.message },
+      };
+      process.stdout.write(JSON.stringify(errorResponse) + '\n');
+      return;
+    }
+
+    if (!request || typeof request !== 'object') {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request' },
+      }) + '\n');
+      return;
+    }
+
+    try {
+      const response = await handleRequest(request);
+      if (response !== null && response !== undefined) {
+        process.stdout.write(JSON.stringify(response) + '\n');
+      }
+    } catch (err) {
+      if (request.id !== undefined) {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: request.id,
+          error: { code: -32603, message: 'Internal error', data: err.message },
+        }) + '\n');
+      }
+    }
+  };
+
+  process.stdin.on('data', (chunk) => {
     buffer += chunk;
 
     // MCP messages are newline-delimited JSON
@@ -578,28 +720,22 @@ export async function mcpCommand() {
     buffer = lines.pop(); // Keep incomplete line in buffer
 
     for (const line of lines) {
-      if (!line.trim()) continue;
-
-      try {
-        const request = JSON.parse(line);
-        const response = await handleRequest(request);
-        process.stdout.write(JSON.stringify(response) + '\n');
-      } catch (err) {
-        const errorResponse = {
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32700, message: 'Parse error', data: err.message },
-        };
-        process.stdout.write(JSON.stringify(errorResponse) + '\n');
-      }
+      queue = queue.then(() => processLine(line));
     }
   });
 
-  process.stdin.on('end', () => process.exit(0));
+  process.stdin.on('end', () => {
+    if (buffer && buffer.trim()) {
+      const trailing = buffer;
+      buffer = '';
+      queue = queue.then(() => processLine(trailing));
+    }
+    queue.finally(() => process.exit(0));
+  });
 }
 
 async function handleRequest(request) {
-  const { jsonrpc, id, method, params } = request;
+  const { id, method, params } = request;
 
   const respond = (result) => ({ jsonrpc: '2.0', id, result });
   const respondError = (code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
@@ -609,14 +745,15 @@ async function handleRequest(request) {
       return respond({
         protocolVersion: '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'praxis', version: '3.0.0' },
+        serverInfo: { name: 'praxis', version: toolVersion() },
       });
 
     case 'tools/list':
       return respond({ tools: TOOLS });
 
     case 'tools/call': {
-      const { name, arguments: args } = params;
+      const { name, arguments: args = {} } = params && typeof params === 'object' ? params : {};
+      if (!name) return respondError(-32602, 'Missing required param: name');
 
       try {
         let result;
@@ -637,7 +774,7 @@ async function handleRequest(request) {
             result = mcpGetFindings(args);
             break;
           case 'suppress_finding':
-            result = mcpSuppressFinding(args);
+            result = await mcpSuppressFinding(args);
             break;
           case 'explain_and_fix':
             result = await explainAndFix(args);
@@ -647,7 +784,7 @@ async function handleRequest(request) {
         }
 
         return respond({
-          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          content: [{ type: 'text', text: JSON.stringify(redactMcpResult(result), null, 2) }],
         });
       } catch (err) {
         return respondError(-32603, err.message);
@@ -658,6 +795,7 @@ async function handleRequest(request) {
       return null; // No response needed for notifications
 
     default:
+      if (id === undefined || id === null) return null; // Notifications must not receive a JSON-RPC response
       return respondError(-32601, `Method not found: ${method}`);
   }
 }

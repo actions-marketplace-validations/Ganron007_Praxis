@@ -10,7 +10,7 @@
  * - Can lead to data leakage, unauthorized actions, or abuse
  *
  * HOW TO USE:
- *   import { containsInjectionAttempt, sanitizeUserInput } from './prompt-injection-patterns';
+ *   import { containsInjectionAttempt, sanitizeUserInput } from './prompt-injection-patterns.js';
  *
  *   if (containsInjectionAttempt(userInput)) {
  *     return "I can't process that request.";
@@ -185,7 +185,7 @@ export const INJECTION_PATTERNS = [
  */
 export function containsInjectionAttempt(input, minSeverity = 'medium') {
   const severityLevels = { low: 0, medium: 1, high: 2 };
-  const minLevel = severityLevels[minSeverity] || 1;
+  const minLevel = severityLevels[minSeverity] ?? 1;
 
   const matches = [];
 

@@ -85,7 +85,9 @@ export function getStandardsSummary(findings = []) {
       totalControls: (s.controls || []).length,
       flaggedControls: 0,
       coverage: `0/${(s.controls || []).length}`,
-      controls: (s.controls || []).map(c => ({ ...c, findingCount: 0, status: 'clear' })),
+      // METH-01 true 3-state model: a control with no deterministic static
+      // producer is 'not_statically_assessable', never reported as clean.
+      controls: (s.controls || []).map(c => ({ ...c, findingCount: 0, status: c.detectable === false ? 'not_statically_assessable' : 'clear' })),
     };
   }
 

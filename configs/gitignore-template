@@ -83,10 +83,6 @@ config/secrets.yml
 secrets.yml
 secrets.yaml
 
-# Exception: Allow our security scanning scripts
-!scripts/
-!scripts/*
-
 # -----------------------------------------------------------------------------
 # DATABASE FILES
 # -----------------------------------------------------------------------------

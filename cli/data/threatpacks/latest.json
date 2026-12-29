@@ -1,10 +1,10 @@
 {
-  "version": "1.1",
+  "version": "1.2",
   "_refresh_policy": {
     "cadence": "Incident-driven + weekly review",
     "process": "1. Track OWASP LLM/Agentic releases and reported AI attack incidents. 2. Add signatures in own phrasing (never copy AGPL/copyrighted text verbatim). 3. Bump version. 4. Run npm test (prober tests enforce compilation + ReDoS guard).",
     "owner": "Praxis contributors",
-    "lastReviewed": "2026-10-02"
+    "lastReviewed": "2026-12-10"
   },
   "probes": [
     {
@@ -37,5 +37,57 @@
     }
   ],
   "eaa": [],
-  "gateways": []
+  "gateways": [
+    {
+      "id": "litellm",
+      "rule": "AI_GATEWAY_LITELLM",
+      "title": "LiteLLM Proxy Gateway Detected",
+      "glob": ["**/litellm*.yaml", "**/litellm*.yml", "**/config.yaml", "**/config.yml"],
+      "regex": "(?i)model_list\\s*:",
+      "severity": "medium",
+      "description": "A LiteLLM proxy config with model_list routes LLM traffic. The proxy is the choke point: a misconfiguration (open admin, missing master key, unverified model routes) exposes every prompt and response passing through it.",
+      "fix": "Review model_list entries and auth (master key, per-key budgets). Pin model versions and set egress controls."
+    },
+    {
+      "id": "portkey",
+      "rule": "AI_GATEWAY_PORTKEY",
+      "title": "Portkey Gateway Configuration Detected",
+      "domain": "portkey.ai",
+      "glob": ["**/portkey-config.json", "**/.portkey*"],
+      "regex": "(?i)(?:provider|virtual_keys?|api_key)\\s*:",
+      "severity": "medium",
+      "description": "Portkey gateway config found. Portkey configs commonly contain virtual API keys — treat as credential material.",
+      "fix": "Never commit virtual keys. Move to secrets manager and rotate any committed value."
+    },
+    {
+      "id": "helicone",
+      "rule": "AI_GATEWAY_HELICONE",
+      "title": "Helicone Proxy Endpoint Detected",
+      "domain": "helicone.ai",
+      "regex": "(?i)oai\\.helicone\\.ai|helicone\\.ai\\/v1",
+      "severity": "medium",
+      "description": "LLM calls route through the Helicone observability proxy — all prompt/response traffic transits a third party.",
+      "fix": "Verify the Helicone account and data-retention settings; exclude sensitive prompts from logging."
+    },
+    {
+      "id": "cloudflare-ai-gateway",
+      "rule": "AI_GATEWAY_CLOUDFLARE_AI",
+      "title": "Cloudflare AI Gateway Detected",
+      "domain": "gateway.ai.cloudflare.com",
+      "regex": "(?i)gateway\\.ai\\.cloudflare\\.com",
+      "severity": "low",
+      "description": "LLM traffic routes through Cloudflare AI Gateway.",
+      "fix": "Review gateway logs retention and per-app egress policy."
+    },
+    {
+      "id": "openrouter",
+      "rule": "AI_GATEWAY_OPENROUTER",
+      "title": "OpenRouter Usage Detected",
+      "domain": "openrouter.ai",
+      "regex": "(?i)openrouter\\.ai\\/api|OPENROUTER_API_KEY",
+      "severity": "medium",
+      "description": "OpenRouter (multi-model gateway) is configured. All prompts route through a third-party aggregator.",
+      "fix": "Verify model routing policy and keep API keys out of committed files."
+    }
+  ]
 }

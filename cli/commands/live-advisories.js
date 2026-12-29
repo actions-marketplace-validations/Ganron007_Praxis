@@ -166,12 +166,53 @@ export async function queryOSV(deps) {
     } catch (err) {
       // Network error — return what we have so far
       if (allResults.length === 0) {
-        throw new Error(`Failed to reach OSV.dev: ${err.message}. Run with --offline to skip live checks.`);
+        throw new Error(`Failed to reach OSV.dev: ${err.message}. Check your network connection and retry.`, { cause: err });
       }
     }
   }
 
   return allResults;
+}
+
+/**
+ * Compute base score from a CVSS v3.0 / v3.1 vector string (FIRST spec).
+ * Accepts numeric score strings too for backward compatibility.
+ */
+function parseCvssV3Score(raw) {
+  if (raw == null) return 0;
+  const s = String(raw).trim();
+  if (/^\d+(?:\.\d+)?$/.test(s)) return parseFloat(s);
+  if (!s.startsWith('CVSS:3.')) return 0;
+
+  const metrics = {};
+  for (const part of s.split('/').slice(1)) {
+    const [k, v] = part.split(':');
+    if (k && v) metrics[k] = v;
+  }
+  const scopeChanged = metrics.S === 'C';
+  const AV = { N: 0.85, A: 0.62, L: 0.55, P: 0.2 }[metrics.AV];
+  const AC = { L: 0.77, H: 0.44 }[metrics.AC];
+  const PR = scopeChanged
+    ? { N: 0.85, L: 0.68, H: 0.5 }[metrics.PR]
+    : { N: 0.85, L: 0.62, H: 0.27 }[metrics.PR];
+  const UI = { N: 0.85, R: 0.62 }[metrics.UI];
+  const C  = { N: 0, L: 0.22, H: 0.56 }[metrics.C];
+  const I  = { N: 0, L: 0.22, H: 0.56 }[metrics.I];
+  const A  = { N: 0, L: 0.22, H: 0.56 }[metrics.A];
+  if ([AV, AC, PR, UI, C, I, A].some(v => v === undefined)) return 0;
+
+  const iss = 1 - (1 - C) * (1 - I) * (1 - A);
+  if (iss <= 0) return 0;
+  const impact = scopeChanged
+    ? 7.52 * (iss - 0.029) - 3.25 * Math.pow(iss - 0.02, 15)
+    : 6.42 * iss;
+  const exploitability = 8.22 * AV * AC * PR * UI;
+  const rawBase = impact <= 0
+    ? 0
+    : scopeChanged
+      ? Math.min(1.08 * (impact + exploitability), 10)
+      : Math.min(impact + exploitability, 10);
+  return Math.ceil(rawBase * 10) / 10;
 }
 
 /**
@@ -187,11 +228,11 @@ function extractSeverity(vuln) {
   const sevEntries = vuln.severity || [];
   for (const entry of sevEntries) {
     if (entry.type === 'CVSS_V3') {
-      const score = parseFloat(entry.score) || 0;
+      const score = parseCvssV3Score(entry.score);
       if (score >= 9.0) return 'critical';
       if (score >= 7.0) return 'high';
       if (score >= 4.0) return 'medium';
-      return 'low';
+      if (score > 0) return 'low';
     }
   }
 

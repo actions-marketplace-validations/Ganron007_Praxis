@@ -9,10 +9,10 @@
  *   4. Updating .env.example with safe placeholders
  *
  * USAGE:
- *   praxis remediate .              Interactive — shows diff, confirms per file
- *   praxis remediate . --dry-run    Preview only, writes nothing
- *   praxis remediate . --yes        Apply all without prompting (CI use)
- *   praxis remediate . --stage      Also run git add on modified files
+ *   praxis fix quick .              Interactive — shows diff, confirms per file
+ *   praxis fix quick . --dry-run    Preview only, writes nothing
+ *   praxis fix quick . --yes        Apply all without prompting (CI use)
+ *   praxis fix quick . --stage      Also run git add on modified files
  *
  * SAFETY GUARANTEES:
  *   - Dry-run by default shows full diff before any write
@@ -26,28 +26,23 @@
  *
  * RECOMMENDED ORDER:
  *   1. praxis rotate   — revoke the exposed key first
- *   2. praxis remediate — fix source code
- *   3. praxis purge-history — scrub git history (v4.0.0)
+ *   2. praxis fix quick — fix source code
+ *   3. Use git filter-repo if secrets were committed to git history
  */
 
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { createInterface } from 'readline';
-import { execSync, execFileSync } from 'child_process';
+import { execFileSafe } from '../core/safe-exec.js';
+import { createHash } from 'crypto';
+import { appendFixLedger } from '../core/fix-plan.js';
 import chalk from 'chalk';
 import ora from 'ora';
 import writeFileAtomic from 'write-file-atomic';
 import fg from '../core/glob.js';
-import {
-  SECRET_PATTERNS,
-  SKIP_DIRS,
-  SKIP_EXTENSIONS,
-  SKIP_FILENAMES,
-  TEST_FILE_PATTERNS,
-  MAX_FILE_SIZE
-} from '../utils/patterns.js';
-import { isHighEntropyMatch, getConfidence, isDocumentedSecretExample } from '../utils/entropy.js';
+import { discoverProjectFiles, scanFileSecrets } from '../core/scanner.js';
+import { maskLineSecrets } from '../core/output/redact.js';
 import * as output from '../utils/output.js';
 
 // =============================================================================
@@ -124,7 +119,7 @@ function computeReplacement(matched, envRef) {
   }
 
   // Case 2: unquoted assignment — key = value  (no quotes around value)
-  const unquotedAssignment = matched.match(/^(.*?[:=]\s*)([^\s"'<>\[\]{},;]{8,})(\s*)$/s);
+  const unquotedAssignment = matched.match(/^(.*?[:=]\s*)([^\s"'<>[\]{},;]{8,})(\s*)$/s);
   if (unquotedAssignment) {
     const [, prefix, secretValue, suffix] = unquotedAssignment;
     return { replacement: prefix + envRef + suffix, secretValue };
@@ -139,8 +134,16 @@ function computeReplacement(matched, envRef) {
  * Uses column index to avoid regex issues with special characters.
  */
 function replaceInLine(line, matched, colIndex, replacement) {
-  const before = line.substring(0, colIndex);
-  const after = line.substring(colIndex + matched.length);
+  let before = line.substring(0, colIndex);
+  let after = line.substring(colIndex + matched.length);
+  // Raw-secret case: the secret sits inside quotes (`k = "AKIA..."`) and the
+  // replacement is a bare env reference — drop the wrapping quotes or the
+  // result is the literal string "process.env.X" (E2E defect, 2026-12-12).
+  const quote = before.slice(-1);
+  if ((quote === '"' || quote === "'") && after.startsWith(quote)) {
+    before = before.slice(0, -1);
+    after = after.slice(1);
+  }
   return before + replacement + after;
 }
 
@@ -156,7 +159,7 @@ function replaceInLine(line, matched, colIndex, replacement) {
  *   - modifiedLines: string[]
  *   - changes: [{lineNum, originalLine, newLine, varName, secretValue}]
  */
-function buildPlan(scanResults, framework, rootPath) {
+function buildPlan(scanResults, framework, _rootPath) {
   const plan = [];
   const seenVarNames = new Set();
 
@@ -182,7 +185,18 @@ function buildPlan(scanResults, framework, rootPath) {
       let lineContent = modifiedLines[lineNum - 1];
       const originalLine = originalLines[lineNum - 1];
 
+      const keptSpans = [];
       for (const f of lineFinders) {
+        const spanStart = f.column - 1;
+        const spanEnd = spanStart + (f.matched?.length || 0);
+        // Overlapping matches on one line (provider-specific + generic secret
+        // patterns hitting the same assignment) must yield ONE edit: applying
+        // both overwrites the first replacement and breaks `fix undo`, which
+        // cannot reverse a span its neighbour already replaced (final-QA defect).
+        // lineFinders is column-descending, so the innermost/rightmost (most
+        // specific) match is kept and wider overlapping matches are skipped.
+        if (keptSpans.some(([s, e]) => spanStart < e && s < spanEnd)) continue;
+        keptSpans.push([spanStart, spanEnd]);
         const baseVarName = patternToEnvVar(f.patternName);
         const varName = uniqueVarName(baseVarName, seenVarNames);
         seenVarNames.add(varName);
@@ -221,7 +235,7 @@ function showDiff(planItem, rootPath) {
   for (const change of planItem.changes) {
     console.log(chalk.gray(`    Line ${change.lineNum}:`));
     // Mask secret value in the diff output — never print raw secrets
-    const maskedOriginal = maskLine(change.originalLine);
+    const maskedOriginal = maskLine(change.originalLine, change.secretValue);
     console.log(chalk.red(`    - ${maskedOriginal.trim()}`));
     console.log(chalk.green(`    + ${change.newLine.trim()}`));
   }
@@ -231,29 +245,55 @@ function showDiff(planItem, rootPath) {
  * Mask what looks like a secret value in a line for safe display.
  * Shows first 4 chars + asterisks so the user can identify which secret it is.
  */
-function maskLine(line) {
-  // Mask quoted strings that look like secrets (>8 chars of alphanum)
-  return line.replace(/["']([a-zA-Z0-9_\-+/=.]{8,})["']/g, (_, val) => {
-    const prefix = val.substring(0, 4);
-    return `"${prefix}${'*'.repeat(Math.min(val.length - 4, 12))}"`;
-  });
+function maskLine(line, rawSecret = null) {
+  return maskLineSecrets(line, rawSecret);
 }
 
 // =============================================================================
 // CONFIRMATION PROMPT
 // =============================================================================
 
-async function confirm(question) {
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  return new Promise((resolve) => {
-    rl.question(chalk.yellow(`\n  ${question} `), (answer) => {
-      rl.close();
-      const a = answer.trim().toLowerCase();
-      if (a === 's' || a === 'skip') resolve('skip');
-      else if (a === 'n' || a === 'no') resolve('no');
-      else resolve('yes');
+// Command-scoped shared line reader (see agent-fix.js): per-question
+// interfaces drop piped answers arriving between questions.
+let sharedRl = null;
+const confirmLineQueue = [];
+const confirmLineWaiters = [];
+let confirmInputClosed = false;
+
+function ensureConfirmReader() {
+  if (!sharedRl) {
+    confirmInputClosed = false;
+    sharedRl = createInterface({ input: process.stdin, output: process.stdout });
+    sharedRl.on('line', (line) => {
+      if (confirmLineWaiters.length > 0) confirmLineWaiters.shift()(line);
+      else confirmLineQueue.push(line);
     });
-  });
+    sharedRl.on('close', () => {
+      confirmInputClosed = true;
+      while (confirmLineWaiters.length > 0) confirmLineWaiters.shift()('');
+    });
+  }
+  return sharedRl;
+}
+
+function closeConfirmReader() {
+  if (sharedRl) { sharedRl.close(); sharedRl = null; }
+  confirmLineQueue.length = 0;
+  confirmInputClosed = false;
+}
+
+async function confirm(question) {
+  ensureConfirmReader();
+  process.stdout.write(chalk.yellow(`\n  ${question} `));
+  let answer;
+  if (confirmLineQueue.length > 0) answer = confirmLineQueue.shift();
+  else if (confirmInputClosed) answer = '';
+  else answer = await new Promise((resolve) => confirmLineWaiters.push(resolve));
+  if (!process.stdin.isTTY) console.log(answer);
+  const a = answer.trim().toLowerCase();
+  if (a === 'y' || a === 'yes') return 'yes';
+  if (a === 's' || a === 'skip') return 'skip';
+  return 'no';
 }
 
 // =============================================================================
@@ -401,7 +441,7 @@ function updateEnvExample(rootPath, envVars) {
 
 function checkPublicRepo(rootPath) {
   try {
-    const remotes = execSync('git remote -v', { cwd: rootPath, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'ignore'] }); // praxis-ignore
+    const remotes = execFileSafe('git', ['remote', '-v'], { cwd: rootPath, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'ignore'] });
     if (remotes.includes('github.com') || remotes.includes('gitlab.com')) {
       // We can't easily check visibility without an API call, so warn if it looks like a hosted repo
       console.log();
@@ -419,7 +459,7 @@ function checkPublicRepo(rootPath) {
 function stageFiles(files, rootPath) {
   if (files.length === 0) return;
   try {
-    execFileSync('git', ['add', ...files], { cwd: rootPath, stdio: 'inherit' }); // praxis-ignore
+    execFileSafe('git', ['add', ...files], { cwd: rootPath, stdio: 'inherit' });
     output.success(`Staged ${files.length} file(s) with git add`);
   } catch {
     output.warning('Could not stage files — run git add manually.');
@@ -431,59 +471,11 @@ function stageFiles(files, rootPath) {
 // =============================================================================
 
 async function findFiles(rootPath) {
-  const globIgnore = Array.from(SKIP_DIRS).map(dir => `**/${dir}/**`);
-  const files = await fg('**/*', {
-    cwd: rootPath, absolute: true, onlyFiles: true, ignore: globIgnore, dot: true
-  });
-
-  const filtered = [];
-  for (const file of files) {
-    const ext = path.extname(file).toLowerCase();
-    if (SKIP_EXTENSIONS.has(ext)) continue;
-    if (SKIP_FILENAMES.has(path.basename(file))) continue;
-    const basename = path.basename(file);
-    if (basename.endsWith('.min.js') || basename.endsWith('.min.css')) continue;
-    if (TEST_FILE_PATTERNS.some(p => p.test(file))) continue;
-    if (basename === '.env' || basename === '.env.example') continue;
-    try {
-      const stats = fs.statSync(file);
-      if (stats.size > MAX_FILE_SIZE) continue;
-    } catch { continue; }
-    filtered.push(file);
-  }
-  return filtered;
+  return discoverProjectFiles(rootPath, { includeTests: false, excludeBasenames: ['.env', '.env.example'] });
 }
 
 async function scanFile(filePath) {
-  const findings = [];
-  try {
-    const content = fs.readFileSync(filePath, 'utf-8');
-    const lines = content.split('\n');
-
-    for (let lineNum = 0; lineNum < lines.length; lineNum++) {
-      const line = lines[lineNum];
-      if (/praxis-ignore/i.test(line)) continue;
-
-      for (const pattern of SECRET_PATTERNS) {
-        pattern.pattern.lastIndex = 0;
-        let match;
-        while ((match = pattern.pattern.exec(line)) !== null) {
-          if (isDocumentedSecretExample(pattern.name, match[0])) continue;
-          if (pattern.requiresEntropyCheck && !isHighEntropyMatch(match[0])) continue;
-          findings.push({
-            line: lineNum + 1,
-            column: match.index + 1,
-            matched: match[0],
-            patternName: pattern.name,
-            severity: pattern.severity,
-            confidence: getConfidence(pattern, match[0]),
-          });
-        }
-      }
-    }
-  } catch { /* skip unreadable files */ }
-
-  return findings;
+  return scanFileSecrets(filePath, { dedupBy: 'none' });
 }
 
 // =============================================================================
@@ -499,7 +491,7 @@ async function scanFile(filePath) {
  *
  * Returns array of human-readable fix descriptions.
  */
-async function autoFixAgentFindings(rootPath, options) { // praxis-ignore — function name, not an agent with elevated permissions
+async function autoFixAgentFindings(rootPath, _options) { // praxis-ignore — function name, not an agent with elevated permissions
   const fixes = [];
 
   // ── 1. Pin GitHub Actions to commit SHA ─────────────────────────────
@@ -545,11 +537,13 @@ async function autoFixAgentFindings(rootPath, options) { // praxis-ignore — fu
         if (/httpOnly/i.test(opts)) return match; // already has it
         modified = true;
         const additions = [];
-        if (!/httpOnly/i.test(opts)) additions.push(' httpOnly: true');
-        if (!/secure/i.test(opts)) additions.push(' secure: true');
-        if (!/sameSite/i.test(opts)) additions.push(" sameSite: 'strict'");
-        const addStr = additions.length > 0 ? ',' + additions.join(',') : '';
-        return prefix + opts.trimEnd() + addStr + ' ' + suffix;
+        if (!/httpOnly/i.test(opts)) additions.push('httpOnly: true');
+        if (!/secure/i.test(opts)) additions.push('secure: true');
+        if (!/sameSite/i.test(opts)) additions.push("sameSite: 'strict'");
+        const trimmed = opts.trimEnd();
+        const isEmpty = trimmed.trim().length === 0;
+        const sep = isEmpty ? ' ' : (trimmed.endsWith(',') ? ' ' : ', ');
+        return prefix + trimmed + sep + additions.join(', ') + ' ' + suffix;
       });
 
       if (modified) {
@@ -584,7 +578,7 @@ async function autoFixAgentFindings(rootPath, options) { // praxis-ignore — fu
 
   // ── 4. Replace hardcoded debug settings with env var reference ──── praxis-ignore
   const configFiles = await fg('**/*.{py,js,ts,env.example}', {
-    cwd: rootPath, absolute: true, ignore: ['**/node_modules/**', '**/dist/**', '**/.env'],
+    cwd: rootPath, absolute: true, dot: true, ignore: ['**/node_modules/**', '**/dist/**', '**/.env'],
   });
 
   for (const filePath of configFiles.slice(0, 100)) {
@@ -622,11 +616,17 @@ async function autoFixAgentFindings(rootPath, options) { // praxis-ignore — fu
 // =============================================================================
 
 export async function remediateCommand(targetPath = '.', options = {}) {
+  try { return await remediateCommandInner(targetPath, options); }
+  finally { closeConfirmReader(); }
+}
+
+async function remediateCommandInner(targetPath = '.', options = {}) {
   const absolutePath = path.resolve(targetPath);
 
   if (!fs.existsSync(absolutePath)) {
     output.error(`Path does not exist: ${absolutePath}`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   // ── 1. Scan ──────────────────────────────────────────────────────────────
@@ -643,7 +643,18 @@ export async function remediateCommand(targetPath = '.', options = {}) {
   spinner.stop();
 
   if (scanResults.length === 0) {
-    output.success('No secrets found — nothing to remediate!');
+    output.success('No secrets found - nothing to remediate!');
+    if (options.all) {
+      const autoFixResults = await autoFixAgentFindings(absolutePath, options);
+      if (autoFixResults.length > 0) {
+        console.log();
+        output.success(`Auto-fixed ${autoFixResults.length} additional issue(s):`);
+        for (const r of autoFixResults) console.log(chalk.gray(`    ✓ ${r}`));
+        if (options.stage) {
+          stageFiles(autoFixResults.map(r => r.split(' — ')[0]).filter(f => fs.existsSync(path.resolve(absolutePath, f))), absolutePath);
+        }
+      }
+    }
     console.log(chalk.gray('\n  Run praxis scan . to double-check.'));
     return;
   }
@@ -755,6 +766,45 @@ export async function remediateCommand(targetPath = '.', options = {}) {
   if (addedVars.length > 0) {
     output.success(`.env updated with ${addedVars.length} variable(s)`);
   }
+
+  // ── 9b. Undo ledger ─────────────────────────────────────────────────────
+  // Record applied edits in .praxis/fixes.jsonl (same FixPlan shape the
+  // interactive fixer writes) so `praxis fix undo` can reverse quick fixes
+  // too. Previously quick fixes left only .praxis-backup/ copies and undo
+  // reported "No fix log found" (E2E defect, 2026-12-12). Best-effort: the
+  // backup directory remains as fallback if the ledger write fails.
+  try {
+    const entries = modifiedFiles.map(f => {
+      const item = plan.find(p => p.file === f);
+      const relPath = path.relative(absolutePath, f);
+      const fileChange = {
+        path: relPath,
+        // Chain edits per line: each step's find is the previous step's
+        // cumulative result, so undo can reverse multi-secret lines.
+        edits: (() => {
+          const prevByLine = new Map();
+          return item.changes.map(c => {
+            const find = prevByLine.get(c.lineNum) ?? c.originalLine;
+            prevByLine.set(c.lineNum, c.newLine);
+            return { find, replace: c.newLine };
+          });
+        })(),
+      };
+      fileChange._afterHash = createHash('sha256').update(fs.readFileSync(f, 'utf8')).digest('hex');
+      return {
+        timestamp: new Date().toISOString(),
+        file: relPath,
+        findings: item.changes.map(c => ({ title: 'Hardcoded secret removed (fix quick)', line: c.lineNum, severity: 'high', rule: 'SECRET_REMEDIATION' })),
+        plan: {
+          summary: 'fix quick: secrets moved to environment variables',
+          files: [fileChange],
+        },
+        verified: true,
+        verificationClass: 'quick',
+      };
+    });
+    for (const entry of entries) appendFixLedger(absolutePath, entry);
+  } catch { /* best-effort ledger; .praxis-backup/ remains the fallback */ }
 
   // ── 10. Update .env.example ───────────────────────────────────────────────
   updateEnvExample(absolutePath, allEnvVars);

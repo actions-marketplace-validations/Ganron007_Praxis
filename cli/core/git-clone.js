@@ -15,11 +15,10 @@
  *   - Secure temporary workspace creation and guaranteed cleanup (try/finally)
  */
 
-import { execFileSync } from 'child_process';
+import { execFileSafe } from './safe-exec.js';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import crypto from 'crypto';
 
 // Regex matching remote Git URLs
 const GIT_URL_PATTERN = /^(?:git@[a-zA-Z0-9_.-]+:|https?:\/\/|git:\/\/|ssh:\/\/|gh:|github:|gitlab:)[^\s]+$/i;
@@ -55,7 +54,16 @@ export function isGitUrl(target = '') {
  */
 export function redactGitUrl(url = '') {
   if (!url || typeof url !== 'string') return '';
-  return url.replace(/(https?:\/\/)([^:@\s]+)(?::([^@\s]+))?@/gi, '$1***@');
+  let raw = url.replace(/((?:https?|ssh|git):\/\/)([^:@\s]+)(?::([^@\s]+))?@/gi, '$1***@');
+  try {
+    const parsed = new URL(raw);
+    if (parsed.search) parsed.search = '?***';
+    if (parsed.hash) parsed.hash = '#***';
+    raw = parsed.toString();
+  } catch {
+    raw = raw.replace(/[?#].*$/, '?***');
+  }
+  return raw;
 }
 
 /**
@@ -88,7 +96,7 @@ export function parseGitUrl(target = '', options = {}) {
   // Extract clean repository name
   let repoName = 'repository';
   const nameMatch = raw.match(/\/([a-zA-Z0-9_.-]+?)(?:\.git)?(?:\/)?$/);
-  if (nameMatch && nameMatch[1]) {
+  if (nameMatch && nameMatch[1] && nameMatch[1] !== '.' && nameMatch[1] !== '..') {
     repoName = nameMatch[1];
   }
 
@@ -107,7 +115,7 @@ export function parseGitUrl(target = '', options = {}) {
     cloneUrl = urlObj.toString();
   }
 
-  return { cloneUrl, displayUrl, repoName, provider };
+  return { cloneUrl, displayUrl, repoName, provider, authToken: token || null };
 }
 
 /**
@@ -117,11 +125,45 @@ export function parseGitUrl(target = '', options = {}) {
  */
 export function checkGitInstalled() {
   try {
-    execFileSync('git', ['--version'], { stdio: 'pipe' });
+    execFileSafe('git', ['--version'], { stdio: 'pipe' });
     return true;
   } catch {
     return false;
   }
+}
+
+function stripUrlCredentials(raw) {
+  try {
+    const url = new URL(raw);
+    url.username = '';
+    url.password = '';
+    return url.toString();
+  } catch {
+    return raw.replace(/((?:https?|ssh|git):\/\/)([^:@\s]+)(?::([^@\s]+))?@/gi, '$1');
+  }
+}
+
+function createAskpass(token, username, verbose) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'praxis-askpass-'));
+  try { fs.chmodSync(dir, 0o700); } catch { /* best effort on Windows */ }
+  const script = path.join(dir, 'askpass.js');
+  fs.writeFileSync(script, `#!/usr/bin/env node\nconst prompt = process.argv[2] || '';\nif (/username/i.test(prompt)) process.stdout.write(${JSON.stringify(username || 'x-access-token')} + '\\n');\nelse process.stdout.write((process.env.PRAXIS_GIT_TOKEN || '') + '\\n');\n`, { mode: 0o700 });
+  let launcher;
+  if (process.platform === 'win32') {
+    launcher = path.join(dir, 'askpass.cmd');
+    fs.writeFileSync(launcher, `@"${process.execPath}" "${script}" %*\r\n`, 'utf8');
+  } else {
+    launcher = path.join(dir, 'askpass.sh');
+    fs.writeFileSync(launcher, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o700 });
+    try { fs.chmodSync(launcher, 0o700); } catch { /* best effort */ }
+  }
+  return {
+    path: launcher,
+    cleanup: () => {
+      try { fs.rmSync(dir, { recursive: true, force: true }); }
+      catch (err) { if (verbose) console.warn(`Praxis: failed to remove temporary Git askpass helper: ${err.message}`); }
+    },
+  };
 }
 
 /**
@@ -141,14 +183,34 @@ export function cloneGitRepo(gitTarget, options = {}) {
     throw new Error('git CLI is required to scan remote repositories. Please install git and ensure it is on PATH.');
   }
 
-  const { cloneUrl, displayUrl, repoName } = parseGitUrl(gitTarget, options);
+  const { cloneUrl, displayUrl, repoName, authToken } = parseGitUrl(gitTarget, options);
+  const safeCloneUrl = stripUrlCredentials(cloneUrl);
+  if (safeCloneUrl.startsWith('-')) {
+    throw new Error('Invalid Git target URL');
+  }
+  if (options.branch !== undefined && options.branch !== null && options.branch !== '') {
+    const branch = String(options.branch);
+    if (branch.startsWith('-') || /[\s\0]/.test(branch)) {
+      throw new Error('Invalid Git branch name');
+    }
+  }
 
-  // Create isolated temp workspace
-  const randSuffix = crypto.randomBytes(6).toString('hex');
-  const tempDir = path.join(os.tmpdir(), `praxis-repo-${repoName}-${randSuffix}`);
-  fs.mkdirSync(tempDir, { recursive: true });
+  // mkdtemp creates a private 0700 directory on POSIX; never place private
+  // clone contents in a predictable world-traversable directory.
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `praxis-repo-${repoName}-`));
+  try { fs.chmodSync(tempDir, 0o700); } catch { /* best effort on Windows */ }
+  let askpass = null;
+  let credential = authToken;
+  let credentialUser = 'x-access-token';
+  try {
+    const parsed = new URL(cloneUrl);
+    if (parsed.password) credential = credential || decodeURIComponent(parsed.password);
+    if (parsed.username) credentialUser = decodeURIComponent(parsed.username);
+  } catch { /* SCP-style/local path */ }
+  if (credential) askpass = createAskpass(credential, credentialUser, Boolean(options.verbose));
 
-  const depth = options.depth !== undefined ? parseInt(options.depth, 10) : (options.gitHistory ? 50 : 1);
+  const parsedDepth = options.depth !== undefined ? Number.parseInt(options.depth, 10) : (options.gitHistory ? 50 : 1);
+  const depth = Number.isFinite(parsedDepth) && parsedDepth >= 0 ? parsedDepth : 1;
   const args = ['clone'];
 
   if (depth > 0 && !options.fullHistory) {
@@ -163,25 +225,30 @@ export function cloneGitRepo(gitTarget, options = {}) {
     args.push('--recurse-submodules');
   }
 
-  args.push(cloneUrl, tempDir);
+  args.push('--', safeCloneUrl, tempDir);
 
   const cleanup = () => {
     try {
       if (fs.existsSync(tempDir)) {
         fs.rmSync(tempDir, { recursive: true, force: true });
       }
-    } catch {
-      // Best-effort cleanup
+    } catch (err) {
+      if (options.verbose) console.warn(`Praxis: failed to remove temporary clone ${tempDir}: ${err.message}`);
+    } finally {
+      askpass?.cleanup();
     }
   };
 
   try {
-    execFileSync('git', args, {
+    const remote = /^(?:https?|ssh|git):\/\/|^git@/i.test(safeCloneUrl);
+    execFileSafe('git', args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       timeout: options.timeout || 120000,
+      allowFileProtocol: !remote,
       env: {
         ...process.env,
         GIT_TERMINAL_PROMPT: '0', // Do not hang on interactive credentials
+        ...(askpass ? { GIT_ASKPASS: askpass.path, PRAXIS_GIT_TOKEN: credential } : {}),
       },
     });
 
@@ -196,7 +263,7 @@ export function cloneGitRepo(gitTarget, options = {}) {
     cleanup();
     // Redact any tokens from error output before rethrowing
     const rawMsg = err.stderr ? err.stderr.toString('utf8') : err.message;
-    const sanitizedMsg = redactGitUrl(rawMsg);
-    throw new Error(`Failed to clone git repository (${displayUrl}): ${sanitizedMsg}`);
+    const sanitizedMsg = redactGitUrl(rawMsg).split(credential || '\0').join('***');
+    throw new Error(`Failed to clone git repository (${displayUrl}): ${sanitizedMsg}`, { cause: err });
   }
 }

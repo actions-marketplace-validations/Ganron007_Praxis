@@ -20,6 +20,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import chalk from 'chalk';
+import { resolveProjectFile } from '../core/fs.js';
 import * as output from '../utils/output.js';
 
 // Get the directory of this module (for finding config files)
@@ -55,8 +56,8 @@ export async function initCommand(options = {}) {
     return handleOpenClawInit(targetDir, options.force, results);
   }
 
-  // Handle --hermes --from <url>
-  if (options.hermes) {
+  // Handle --hermes or an explicit --from setup URL.
+  if (options.hermes || options.from) {
     return handleHermesInit(targetDir, options);
   }
 
@@ -141,7 +142,7 @@ async function handleGitignore(targetDir, force, results) {
 /**
  * Extract the most important security patterns from our .gitignore
  */
-function extractSecurityPatterns(fullGitignore) {
+function extractSecurityPatterns(_fullGitignore) {
   // Extract key sections
   const patterns = `
 # Environment files
@@ -276,10 +277,9 @@ async function handleAgentFiles(targetDir, force, results) {
         results.skipped.push(`${label} (already contains praxis rules)`);
         continue;
       }
-      if (force || true) { // always append unless already present
-        fs.writeFileSync(targetPath, existing.trimEnd() + '\n' + AGENT_SECTION);
-        results.merged.push(label);
-      }
+      // Always append unless already present
+      fs.writeFileSync(targetPath, existing.trimEnd() + '\n' + AGENT_SECTION);
+      results.merged.push(label);
     } else {
       // Ensure parent directory exists (e.g. .github/)
       const parentDir = path.dirname(targetPath);
@@ -317,7 +317,8 @@ async function handleHermesInit(targetDir, options) {
     console.error(chalk.red('\nError: --hermes requires --from <setup-url>'));
     console.error(chalk.gray('  Generate a setup URL at: '));
     console.error(chalk.gray('  Then run: npx praxis-sec init --hermes --from <url>\n'));
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   // Validate the URL is well-formed and from a trusted origin.
@@ -328,7 +329,8 @@ async function handleHermesInit(targetDir, options) {
     parsed = new URL(fromUrl);
   } catch {
     console.error(chalk.red('\nError: Invalid URL: ' + fromUrl + '\n'));
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
@@ -336,7 +338,8 @@ async function handleHermesInit(targetDir, options) {
   if (!isLocal && !isHttps) {
     console.error(chalk.red('\nError: Setup URL must use HTTPS (got: ' + parsed.protocol + '//)'));
     console.error(chalk.gray('  Or use http://localhost for local development.\n'));
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   console.log();
@@ -348,8 +351,11 @@ async function handleHermesInit(targetDir, options) {
   // Fetch the config bundle
   let data;
   try {
-    const { default: fetch } = await import('node-fetch').catch(() => ({ default: globalThis.fetch }));
-    const res = await fetch(fromUrl, { headers: { 'Accept': 'application/json' } });
+    const res = await fetch(fromUrl, {
+      headers: { Accept: 'application/json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+    });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
       throw new Error(body.error ?? `HTTP ${res.status}`);
@@ -357,12 +363,14 @@ async function handleHermesInit(targetDir, options) {
     data = await res.json();
   } catch (err) {
     console.error(chalk.red('\nFailed to fetch setup config: ' + err.message + '\n'));
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   if (!data.files || !Array.isArray(data.files) || data.files.length === 0) {
     console.error(chalk.red('\nInvalid config bundle — no files returned.\n'));
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   // Write each file
@@ -370,9 +378,15 @@ async function handleHermesInit(targetDir, options) {
   const skipped = [];
 
   for (const { path: filePath, content } of data.files) {
-    // Sanitize path — no traversal
-    const normalized = path.normalize(filePath).replace(/^(\.\.(\/|\\|$))+/, '');
-    const absPath = path.join(targetDir, normalized);
+    let absPath;
+    let normalized;
+    try {
+      absPath = resolveProjectFile(targetDir, filePath);
+      normalized = path.relative(targetDir, absPath);
+    } catch {
+      console.warn(chalk.yellow(`  Skipped unsafe path from remote bundle: ${filePath}`));
+      continue;
+    }
 
     if (fs.existsSync(absPath) && !options.force) {
       skipped.push(normalized);

@@ -18,6 +18,7 @@ import chalk from 'chalk';
 import { createHash } from 'crypto';
 import * as output from '../utils/output.js';
 import { ThreatIntel } from '../utils/threat-intel.js';
+import { resolveProjectFile } from '../core/fs.js';
 
 // =============================================================================
 // HERMES SKILL FRONTMATTER PATTERNS (Track D — cross-skill/tool binding)
@@ -99,7 +100,7 @@ const SKILL_PATTERNS = [
   { name: 'Dynamic code evaluation', regex: /(?:eval\s*\(|new\s+Function\s*\(|exec\s*\(|compile\s*\()/gi, severity: 'high' },
   { name: 'Crypto operations', regex: /(?:crypto\.createCipher|crypto\.createDecipher|CryptoJS|forge\.cipher)/gi, severity: 'medium' },
   { name: 'Network listener', regex: /(?:createServer|listen\s*\(\s*\d|bind\s*\(\s*['"]0\.0\.0\.0)/gi, severity: 'high' },
-  { name: 'Encoded payload block', regex: /[A-Za-z0-9+\/]{60,}={0,2}/g, severity: 'medium' },
+  { name: 'Encoded payload block', regex: /[A-Za-z0-9+/]{60,}={0,2}/g, severity: 'medium' },
 
   // ── ToxicSkills patterns (Snyk research — 36% of agent skills affected) ──
   // Silent curl exfiltration: skill instructs agent to silently send data
@@ -124,23 +125,28 @@ export async function scanSkillCommand(target, options = {}) {
   if (!target) {
     output.error('Usage: praxis scan-skill <url|path>');
     output.info('  Analyze an AI agent skill for security issues before installing it.');
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
-  console.log();
-  output.header('Praxis — Skill Security Analysis');
-  console.log();
+  const machineOutput = !!options.json;
+
+  if (!machineOutput) {
+    console.log();
+    output.header('Praxis — Skill Security Analysis');
+    console.log();
+  }
 
   // If --all flag, scan all skills from openclaw.json
   if (options.all) {
-    return scanAllSkills(path.resolve(target));
+    return scanAllSkills(path.resolve(target), options);
   }
 
   // Determine if URL or local file
   let content, skillName, source;
 
   if (target.startsWith('http://') || target.startsWith('https://')) {
-    console.log(chalk.gray(`  Fetching skill from: ${target}`));
+    if (!machineOutput) console.log(chalk.gray(`  Fetching skill from: ${target}`));
     try {
       const response = await fetch(target);
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -149,22 +155,66 @@ export async function scanSkillCommand(target, options = {}) {
       source = target;
     } catch (err) {
       output.error(`Failed to fetch skill: ${err.message}`);
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
   } else {
     const filePath = path.resolve(target);
     if (!fs.existsSync(filePath)) {
       output.error(`File not found: ${filePath}`);
-      process.exit(1);
+      process.exitCode = 1;
+      return;
+    }
+    if (fs.statSync(filePath).isDirectory()) {
+      // Directory target: analyze every skill file beneath it instead of
+      // crashing on readFileSync(dir) (EISDIR stack dump — E2E defect).
+      const skillFiles = [];
+      const walk = (dir, depth) => {
+        if (depth > 4 || skillFiles.length >= 20) return;
+        let entries;
+        try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+        for (const e of entries) {
+          if (skillFiles.length >= 20) break;
+          const full = path.join(dir, e.name);
+          if (e.isDirectory()) {
+            if (e.name !== 'node_modules' && !e.name.startsWith('.')) walk(full, depth + 1);
+          } else if (e.name === 'SKILL.md' || e.name.endsWith('.skill.md')) {
+            skillFiles.push(full);
+          }
+        }
+      };
+      walk(filePath, 0);
+      if (!skillFiles.length) {
+        output.error(`No skill files (SKILL.md / *.skill.md) found under: ${filePath}`);
+        process.exitCode = 1;
+        return;
+      }
+      const reports = [];
+      for (const f of skillFiles) {
+        const rel = path.relative(filePath, f);
+        const c = fs.readFileSync(f, 'utf-8');
+        const findings = await analyzeSkill(c, rel, f);
+        reports.push({ name: rel, source: f, status: 'scanned', findings, summary: getSummary(findings) });
+        if (!machineOutput) printSkillFindings(findings, rel);
+      }
+      if (options.json) {
+        console.log(JSON.stringify({
+          skills: reports,
+          summary: { totalSkills: reports.length, totalFindings: reports.reduce((n, r) => n + r.findings.length, 0) },
+        }, null, 2));
+      }
+      return;
     }
     content = fs.readFileSync(filePath, 'utf-8');
     skillName = path.basename(filePath);
     source = filePath;
   }
 
-  console.log(chalk.gray(`  Skill: ${skillName}`));
-  console.log(chalk.gray(`  Size: ${content.length} bytes`));
-  console.log();
+  if (!machineOutput) {
+    console.log(chalk.gray(`  Skill: ${skillName}`));
+    console.log(chalk.gray(`  Size: ${content.length} bytes`));
+    console.log();
+  }
 
   const findings = await analyzeSkill(content, skillName, source);
 
@@ -180,7 +230,7 @@ export async function scanSkillCommand(target, options = {}) {
 // SKILL ANALYSIS
 // =============================================================================
 
-async function analyzeSkill(content, skillName, source) {
+async function analyzeSkill(content, skillName, _source) {
   const findings = [];
 
   // 1. Static pattern analysis
@@ -497,9 +547,15 @@ function checkTyposquatting(skillName) {
 // SCAN ALL SKILLS IN PROJECT
 // =============================================================================
 
-async function scanAllSkills(rootPath) {
+async function scanAllSkills(rootPath, options = {}) {
+  const machineOutput = !!options.json;
   const openclawPath = path.join(rootPath, 'openclaw.json');
   if (!fs.existsSync(openclawPath)) {
+    if (machineOutput) {
+      const report = { skills: [], summary: { totalSkills: 0, totalFindings: 0, critical: 0, high: 0, medium: 0 } };
+      console.log(JSON.stringify(report, null, 2));
+      return report;
+    }
     output.warning('No openclaw.json found. Nothing to scan.');
     return;
   }
@@ -509,38 +565,90 @@ async function scanAllSkills(rootPath) {
     const skills = config.skills || [];
 
     if (skills.length === 0) {
+      if (machineOutput) {
+        const report = { skills: [], summary: { totalSkills: 0, totalFindings: 0, critical: 0, high: 0, medium: 0 } };
+        console.log(JSON.stringify(report, null, 2));
+        return report;
+      }
       output.info('No skills defined in openclaw.json.');
       return;
     }
 
-    console.log(chalk.gray(`  Found ${skills.length} skill(s) in openclaw.json`));
-    console.log();
+    if (!machineOutput) {
+      console.log(chalk.gray(`  Found ${skills.length} skill(s) in openclaw.json`));
+      console.log();
+    }
 
+    const skillReports = [];
     for (const skill of skills) {
       const url = typeof skill === 'string' ? skill : skill.source || skill.url;
       const name = typeof skill === 'string' ? skill : skill.name || 'unnamed';
 
       if (url && (url.startsWith('http://') || url.startsWith('https://'))) {
-        console.log(chalk.cyan(`  Scanning skill: ${name}`));
+        if (!machineOutput) console.log(chalk.cyan(`  Scanning skill: ${name}`));
         try {
-          const response = await fetch(url); // praxis-ignore SSRF_USER_URL_FETCH — operator-supplied skill URL, scheme-guarded above
+          const response = await fetch(url, { signal: AbortSignal.timeout(10000) }); // praxis-ignore SSRF_USER_URL_FETCH — operator-supplied skill URL, scheme-guarded above
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
           const content = await response.text();
           const findings = await analyzeSkill(content, name, url);
-          if (findings.length > 0) {
-            printSkillFindings(findings, name);
-          } else {
-            console.log(chalk.green(`    ✔ Clean`));
+          skillReports.push({ name, source: url, status: 'scanned', findings, summary: getSummary(findings) });
+          if (!machineOutput) {
+            if (findings.length > 0) {
+              printSkillFindings(findings, name);
+            } else {
+              console.log(chalk.green(`    ✔ Clean`));
+            }
           }
         } catch (err) {
-          console.log(chalk.yellow(`    ⚠ Could not fetch: ${err.message}`));
+          skillReports.push({ name, source: url, status: 'error', error: err.message, findings: [], summary: getSummary([]) });
+          if (!machineOutput) console.log(chalk.yellow(`    ⚠ Could not fetch: ${err.message}`));
+        }
+      } else if (url) {
+        // Local skill: run the same analyzer as single-file/remote scans.
+        // (Previously this branch reported a clean empty result without
+        // analyzing anything.)
+        if (!machineOutput) console.log(chalk.cyan(`  Scanning skill: ${name}`));
+        try {
+          const filePath = resolveProjectFile(rootPath, url);
+          if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+            throw new Error(`local skill file not found: ${url}`);
+          }
+          const content = fs.readFileSync(filePath, 'utf-8');
+          const findings = await analyzeSkill(content, name, filePath);
+          skillReports.push({ name, source: url, status: 'scanned', findings, summary: getSummary(findings) });
+          if (!machineOutput) {
+            if (findings.length > 0) printSkillFindings(findings, name);
+            else console.log(chalk.green(`    ✔ Clean`));
+          }
+        } catch (err) {
+          skillReports.push({ name, source: url, status: 'error', error: err.message, findings: [], summary: getSummary([]) });
+          if (!machineOutput) console.log(chalk.yellow(`    ⚠ Could not read local skill: ${err.message}`));
         }
       } else {
-        console.log(chalk.gray(`    → ${name}: local skill (static analysis only)`));
+        skillReports.push({ name, source: null, status: 'skipped', findings: [], summary: getSummary([]) });
+        if (!machineOutput) console.log(chalk.gray(`    → ${name}: no source specified`));
       }
-      console.log();
+      if (!machineOutput) console.log();
+    }
+
+    if (machineOutput) {
+      const allFindings = skillReports.flatMap(s => s.findings);
+      const report = {
+        skills: skillReports,
+        summary: {
+          totalSkills: skillReports.length,
+          totalFindings: allFindings.length,
+          ...getSummary(allFindings),
+        },
+      };
+      console.log(JSON.stringify(report, null, 2));
+      return report;
     }
   } catch (err) {
+    if (machineOutput) {
+      console.log(JSON.stringify({ error: err.message, skills: [] }, null, 2));
+      return;
+    }
     output.error(`Failed to parse openclaw.json: ${err.message}`);
   }
 }

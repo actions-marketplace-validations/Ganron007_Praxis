@@ -6,9 +6,9 @@ version is explicit and command execution does not silently download a new one.
 
 ## Requirements and installation
 
-- Node.js 18 or newer and Claude Code with plugin support.
-- Praxis CLI 1.2.4 or newer. Install `praxis-sec` from npm after publication,
-  or use the tarball/source from the [GitHub release](https://github.com/Ganron007/Praxis/releases/tag/v1.2.4).
+- Node.js 24.15 or newer and Claude Code with plugin support.
+- Praxis CLI 3.0.0 or newer. Install `praxis-sec` from npm after publication,
+  or use the tarball/source from the [GitHub release](https://github.com/Ganron007/Praxis/releases/tag/v3.0.0).
 - Verify the CLI with `praxis --version` before invoking these skills.
 
 From a checkout of this repository, load the plugin directly:
@@ -27,15 +27,15 @@ names below in the loaded session.
 
 | Skill | Purpose |
 | --- | --- |
-| `/praxis` | Full static audit and prioritized findings |
-| `/praxis-scan` | Fast secret/pattern scan |
-| `/praxis-score` | Score summary and its limitations |
-| `/praxis-red-team` | Static adversarial scanner pack |
-| `/praxis-baseline` | Review and manage accepted findings |
-| `/praxis-fix` | Preview deterministic fixes, apply authorized changes, verify |
-| `/praxis-deep` | Optional provider-backed analysis |
-| `/praxis-ci` | Severity/score gates and CI examples |
-| `/praxis-hooks` | Install, inspect, or remove Claude Code hooks |
+| `/praxis:praxis` | Full static audit and prioritized findings |
+| `/praxis:praxis-scan` | Fast secret/pattern scan |
+| `/praxis:praxis-score` | Score summary and its limitations |
+| `/praxis:praxis-scan-ai` | Static AI/LLM/ML scanner pack (`praxis scan ai`) |
+| `/praxis:praxis-baseline` | Review and manage accepted findings |
+| `/praxis:praxis-fix` | Preview deterministic fixes, apply authorized changes, verify |
+| `/praxis:praxis-deep` | Optional provider-backed analysis |
+| `/praxis:praxis-ci` | Severity/score gates and CI examples |
+| `/praxis:praxis-hooks` | Install, inspect, or remove Claude Code hooks |
 
 ## Interpreting results
 

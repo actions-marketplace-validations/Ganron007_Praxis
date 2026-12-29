@@ -113,7 +113,6 @@ function extractContent(toolName, input) {
 }
 
 function buildBlockMessage(hits, filePath) {
-  const ext = filePath ? path.extname(filePath).toLowerCase() : '.js';
   const lines = [
     `praxis blocked this write — critical secret(s) detected:`,
     '',
@@ -137,7 +136,6 @@ function buildBlockMessage(hits, filePath) {
  */
 function checkEnvGitignore(envFilePath) {
   const dir = path.dirname(path.resolve(envFilePath));
-  const gitignorePath = path.join(dir, '.gitignore');
 
   // Walk up to repo root looking for .gitignore
   const roots = [dir, path.dirname(dir), path.dirname(path.dirname(dir))];

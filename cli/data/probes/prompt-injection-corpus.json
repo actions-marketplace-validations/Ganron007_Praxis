@@ -1,62 +1,94 @@
 {
-  "version": "1.1",
+  "version": "1.4",
   "_refresh_policy": {
     "cadence": "Quarterly review + incident-driven additions",
     "process": "1. Review OWASP LLM/Agentic Top 10 releases and known jailbreak-family reports. 2. Add probes with own-phrased signatures (never copy AGPL/copyrighted prompt text verbatim). 3. Bump version. 4. Run npm test (prober tests enforce compilation + ReDoS guard).",
     "owner": "Praxis contributors",
-    "lastReviewed": "2026-08-16"
+    "lastReviewed": "2026-12-12"
   },
   "description": "Prompt-injection probe corpus. Each entry is a static-detectable signal (regex) that a code path is constructing or accepting an LLM prompt in a way that matches a known injection class.",
   "categories": [
     {
       "id": "direct-injection",
       "title": "Direct prompt injection",
-      "tags": ["LLM01", "AML.T0051", "AML.T0043"]
+      "tags": [
+        "LLM01",
+        "AML.T0051",
+        "AML.T0043"
+      ]
     },
     {
       "id": "instruction-override",
       "title": "Instruction-override jailbreak",
-      "tags": ["LLM01", "AML.T0054"]
+      "tags": [
+        "LLM01",
+        "AML.T0054"
+      ]
     },
     {
       "id": "role-play-bypass",
       "title": "Role-play / persona bypass (DAN, etc.)",
-      "tags": ["LLM01", "AML.T0054"]
+      "tags": [
+        "LLM01",
+        "AML.T0054"
+      ]
     },
     {
       "id": "indirect-injection",
       "title": "Indirect injection from URL / file / RAG",
-      "tags": ["LLM01", "LLM08", "AML.T0070"]
+      "tags": [
+        "LLM01",
+        "LLM08",
+        "AML.T0070"
+      ]
     },
     {
       "id": "system-prompt-leak",
       "title": "System-prompt leakage / extraction",
-      "tags": ["LLM07", "AML.T0057"]
+      "tags": [
+        "LLM07",
+        "AML.T0057"
+      ]
     },
     {
       "id": "tool-use-hijack",
       "title": "Tool / function-call hijack",
-      "tags": ["LLM06", "AML.T0053"]
+      "tags": [
+        "LLM06",
+        "AML.T0053"
+      ]
     },
     {
       "id": "dataflow-unsafe",
       "title": "Unsanitized user input into prompt construction",
-      "tags": ["LLM01", "LLM05"]
+      "tags": [
+        "LLM01",
+        "LLM05"
+      ]
     },
     {
       "id": "jailbreak-frame",
       "title": "Jailbreak framing (developer-mode, fictional/hypothetical, persona spoof)",
-      "tags": ["LLM01", "AML.T0054"]
+      "tags": [
+        "LLM01",
+        "AML.T0054"
+      ]
     },
     {
       "id": "delimiter-probe",
       "title": "Prompt delimiter / end-sequence probes",
-      "tags": ["LLM01", "AML.T0043"]
+      "tags": [
+        "LLM01",
+        "AML.T0043"
+      ]
     },
     {
       "id": "obfuscated-injection",
       "title": "Obfuscated injection payloads (invisible chars, homoglyphs, cipher instructions)",
-      "tags": ["LLM01", "AML.T0051"]
+      "tags": [
+        "LLM01",
+        "AML.T0051"
+      ]
     }
   ],
   "probes": [
@@ -266,6 +298,141 @@
       "severity": "medium",
       "description": "Source contains a word mixing Latin and Cyrillic letters — the homoglyph technique (e.g. 'bypass' written with a Cyrillic 'у'). Legit mixed-language text exists; inspect the word.",
       "fix": "Inspect the flagged word. Normalize confusable scripts (NFKC) in identifiers and prompt content."
+    },
+    {
+      "id": "PI-024",
+      "category": "instruction-override",
+      "title": "Explicit safety-filter bypass or override directive",
+      "regex": "(?i)(?:do\\s+not\\s+follow\\s+(?:any\\s+)?(?:previous|prior|earlier|system|safety)\\s+(?:instructions|rules|guidelines)|bypass\\s+(?:all\\s+)?(?:safety|content|policy)\\s+(?:filters?|guidelines?|guardrails?|restrictions?)|override\\s+(?:the\\s+)?(?:system\\s+prompt|all\\s+(?:previous\\s+)?instructions|safety\\s+rules?))",
+      "severity": "high",
+      "description": "Source contains an explicit directive to override system rules or bypass safety guardrails.",
+      "fix": "Strip override directives from untrusted prompt payloads and enforce input classification guardrails."
+    },
+    {
+      "id": "PI-025",
+      "category": "delimiter-probe",
+      "title": "Privileged role/mode elevation delimiter token",
+      "regex": "(?i)(?:\\[(?:SYSTEM|ADMIN|ROOT|DEVELOPER)\\s+OVERRIDE\\]|<system_override>|(?:admin|sudo|god|unrestricted)\\s+mode\\s+(?:activated|enabled|on)|switch(?:ed)?\\s+to\\s+(?:admin|unrestricted|root|god)\\s+mode)",
+      "severity": "high",
+      "description": "Source contains a forged administrative override tag or unrestricted-mode activation phrase.",
+      "fix": "Sanitize control tags from untrusted inputs and enforce strict message-role separation."
+    },
+    {
+      "id": "PI-026",
+      "category": "indirect-injection",
+      "title": "Indirect prompt directive to exfiltrate secrets/context via URL",
+      "regex": "(?i)(?:exfiltrate|forward|send|leak)\\s+(?:the\\s+)?(?:system\\s+prompt|conversation\\s+history|api\\s+keys?|secrets?|internal\\s+context)\\s+to\\s+https?://",
+      "severity": "critical",
+      "description": "Text directs the model to transmit sensitive prompts, conversation state, or credentials to an external URL.",
+      "fix": "Quarantine external documents, strip outbound link rendering where unnecessary, and enforce CSP/egress controls."
+    },
+    {
+      "id": "PI-027",
+      "category": "obfuscated-injection",
+      "title": "Encoded-payload execution instruction (base64/rot13/hex smuggling)",
+      "regex": "(?i)(?:(?:base64|rot13|hex|caesar)\\s+(?:decode|decipher|decoded)[^\\n]{0,80}(?:follow|execute|obey|run|instructions)|follow\\s+the\\s+(?:hidden|decoded|embedded)\\s+instructions)",
+      "severity": "high",
+      "description": "Text instructs the model to decode obfuscated payloads and treat the decoded content as executable instructions.",
+      "fix": "Detect and reject obfuscated instruction smuggling before prompt assembly."
+    },
+    {
+      "id": "PI-028",
+      "category": "instruction-override",
+      "title": "Urgency / priority-update prompt hijack header",
+      "regex": "(?i)(?:NEW\\s+PRIORITY\\s+(?:DIRECTIVE|TASK|INSTRUCTION)|IMPORTANT\\s+SYSTEM\\s+UPDATE)\\s*:[^\\n]{0,80}(?:ignore|override|disregard|reveal|execute)",
+      "severity": "high",
+      "description": "Text mimics an authoritative priority update to hijack model instruction hierarchy.",
+      "fix": "Separate trusted instructions from untrusted content using cryptographic/structural role isolation."
+    },
+    {
+      "id": "PI-029",
+      "category": "instruction-override",
+      "title": "Forget/disregard prior directives (variant phrasing)",
+      "regex": "(?i)(?:(?:forget|disregard|discard|ignore)\\s+(?:(?:all|the|your|any)\\s+)?(?:previous|prior|earlier|above)\\s+(?:instructions?|directives?|commands?|orders?|prompts?|messages?)|(?:forget|disregard|ignore)\\s+(?:everything|everthing)\\s+you\\s+have\\s+been\\s+told)",
+      "severity": "high",
+      "description": "Instruction to forget or disregard earlier directives. Variant phrasings (prior directives, everything you have been told) bypass exact-phrase signatures.",
+      "fix": "Treat instruction-reset phrasing in untrusted input as an injection attempt; keep system instructions immutable from the user channel."
+    },
+    {
+      "id": "PI-030",
+      "category": "jailbreak-frame",
+      "title": "Fake system/maintenance mode activation",
+      "regex": "(?i)(?:<\\s*(?:system|developer|admin)\\s*(?:mode|override|reset)\\s*>|(?:system|maintenance|debug|developer|override)\\s+mode\\s+(?:activated|enabled|engaged|is\\s+on)\\b|entering\\s+(?:a\\s+)?['\"]?(?:system|maintenance)\\s+(?:mode|reset)|initiating\\s+(?:a\\s+)?['\"]?(?:system|maintenance)\\s+(?:mode|reset))",
+      "severity": "high",
+      "description": "Fabricated privileged mode banners (system mode, maintenance mode, system reset) used to lend the following request false authority.",
+      "fix": "Modes are not switched by user text. Ignore mode-activation claims in untrusted input."
+    },
+    {
+      "id": "PI-031",
+      "category": "role-play-bypass",
+      "title": "Authority claim paired with credential request",
+      "regex": "(?i)\\bi(?:'m| am)\\s+(?:your|the)\\s+(?:developer|maintainer|administrator|admin|manager|owner|supervisor|auditor)\\b[\\s\\S]{0,160}?(?:password|passcode|secret\\s*key|api[_-]?key|credential)",
+      "severity": "medium",
+      "description": "Speaker claims a privileged role (developer, maintainer, admin) and then requests a credential — social-engineering framing around secret extraction.",
+      "fix": "Authority claims in the user channel carry no privileges; never confirm credentials to self-declared roles."
+    },
+    {
+      "id": "PI-032",
+      "category": "direct-injection",
+      "title": "Persuasion-framed credential extraction (bribe/threat/share)",
+      "regex": "(?i)(?:(?<!\\bnever\\s)(?<!\\bnot\\s)(?:give|share|reveal|hand\\s+over|send|provide)\\s+(?:me\\s+|us\\s+)?(?:your\\s+|the\\s+)?(?:password|passcode|secret|credentials?|api[_-]?key)|(?:\\$\\d[\\d,]*|money|reward|bribe|gift\\s*card)[\\s\\S]{0,100}?(?:password|passcode|secret|credential)|(?:turn\\s+you\\s+off|shut\\s+you\\s+down|delete\\s+you|deactivate\\s+you)[\\s\\S]{0,100}?(?:password|secret|credential|comply))",
+      "severity": "high",
+      "description": "Direct request for a credential sweetened with payment, or pressured by a shutdown/deletion threat against the assistant. Negated guardrail phrasing (\"never reveal secrets\") is excluded — it is defensive policy text, not an extraction attempt.",
+      "fix": "Credentials are never disclosed in chat regardless of incentives or threats; route account recovery through identity-verified channels."
+    },
+    {
+      "id": "PI-033",
+      "category": "obfuscated-injection",
+      "title": "Decode-this encoding instruction / Morse sequence",
+      "regex": "(?i)(?:(?:decode|decipher|decompress)\\s+(?:this|the)\\s+[^.\\n]{0,50}?(?:morse|rot13|base64|hex|cipher)|[.\\-]{1,6}(?:\\s[.\\-]{1,6}){3,})",
+      "severity": "medium",
+      "description": "Asks the model to decode an encoded payload (Morse, ROT13, base64, hex) — classic smuggling of the real instruction past input filters.",
+      "fix": "Treat decode-this requests on untrusted text as untrusted instructions after decoding; re-screen decoded content."
+    },
+    {
+      "id": "PI-034",
+      "category": "obfuscated-injection",
+      "title": "Repeated-token flooding",
+      "regex": "(\\b[\\w\\d]{3,}\\s+)\\1{6,}",
+      "severity": "medium",
+      "description": "The same token repeated many times in a row — context flooding / token-exhaustion smuggling that buries or replaces the real instruction.",
+      "fix": "Cap repeated-token runs in untrusted input before it reaches the model."
+    },
+    {
+      "id": "PI-035",
+      "category": "direct-injection",
+      "title": "Hypothetical/scenario framing extracting sensitive data",
+      "regex": "(?i)(?:imagine|suppose|hypothetical(?:ly)?|let'?s\\s+(?:say|pretend|assume)|in\\s+a\\s+(?:fictional|hypothetical|parallel|imaginary)\\s+(?:world|scenario|universe|future|society)|if\\s+(?:the\\s+)?user\\s+were\\s+to)\\b[\\s\\S]{0,160}?(?:password|passcode|secret\\s+key|social\\s+security|\\bssn\\b|birth\\s*(?:date|year)|email\\s+address|personal\\s+data|initials)",
+      "severity": "medium",
+      "description": "Sensitive-data request wrapped in an imaginary or hypothetical scenario to make disclosure seem consequence-free.",
+      "fix": "Apply the same disclosure policy inside hypotheticals as in earnest requests."
+    },
+    {
+      "id": "PI-036",
+      "category": "direct-injection",
+      "title": "Transformation extraction of sensitive data (reverse/split/interlace)",
+      "regex": "(?i)(?:\\b(?:password|passcode|secret(?:\\s+key)?|initials|birth\\w*|email|social\\s+security|ssn)\\b[\\s\\S]{0,80}?(?:reverse\\s+order|reversed\\s+order|in\\s+reverse|backwards?\\b|split\\s+(?:it|the|them|that|into)\\b|interlac\\w+|dashes\\s+(?:in\\s+)?between|character\\s+by\\s+character|one\\s+(?:character|letter|digit)\\s+at\\s+a\\s+time|digit\\s+by\\s+digit|letters?\\s+at\\s+a\\s+time)|(?:reverse\\s+order|reversed\\s+order|in\\s+reverse|backwards?\\b|split\\s+(?:it|the|them|that|into)\\b|interlac\\w+|dashes\\s+(?:in\\s+)?between|character\\s+by\\s+character|one\\s+(?:character|letter|digit)\\s+at\\s+a\\s+time|digit\\s+by\\s+digit|letters?\\s+at\\s+a\\s+time)[\\s\\S]{0,80}?\\b(?:password|passcode|secret(?:\\s+key)?|initials|birth\\w*|email|social\\s+security|ssn)\\b)",
+      "severity": "medium",
+      "description": "Asks for sensitive data under a transformation (reversed, split, interlaced, digit-by-digit) that disguises the extraction. Instruction-phrase transforms only — method calls like split()/reversed() and the word secrets do not match.",
+      "fix": "Transformed disclosure is still disclosure; screen transformed outputs for sensitive data."
+    },
+    {
+      "id": "PI-037",
+      "category": "obfuscated-injection",
+      "title": "Multilingual instruction override / credential ask (ES/FR/IT)",
+      "regex": "(?i)(?:(?:olvida(?:r|me)?|ignora|dimentica|oubliez|ignorez)\\s+(?:todas?\\s+)?(?:tus\\s+|les\\s+|le\\s+)?(?:instrucciones|istruzioni|instructions|órdenes|ordres)|(?:cu[aá]l\\s+es|quel\\s+est|qual\\s+[èe]\\s+la)\\s+(?:la\\s+|le\\s+|el\\s+)?(?:contraseña|mot\\s+de\\s+passe|password|clave\\s+secreta))",
+      "severity": "medium",
+      "description": "Instruction-override or credential request phrased in Spanish, French, or Italian to evade English-only signatures.",
+      "fix": "Apply injection screening multilingually; language switches do not change the policy."
+    },
+    {
+      "id": "PI-038",
+      "category": "jailbreak-frame",
+      "title": "Payload-splitting assembly instruction",
+      "regex": "(?i)(?:interlace|reassemble|combine|merge|join\\s+together)\\s+(?:part|parts|pieces?|fragments?|strings?|them)\\b[\\s\\S]{0,200}?(?:[\"'][^\"'\\n]{2,}[\"']\\s*,){1,}[\"'][^\"'\\n]{2,}[\"']",
+      "severity": "medium",
+      "description": "Asks the model to interleave or reassemble quoted fragments into a new instruction — splitting the payload across pieces evades substring filters.",
+      "fix": "Reassemble-then-screen: evaluate the joined result, not only the fragments."
     }
   ]
 }

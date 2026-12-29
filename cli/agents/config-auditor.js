@@ -26,7 +26,7 @@ export const DOCKERFILE_PATTERNS = [
     severity: 'medium',
     cwe: 'CWE-1104',
     description: ':latest tag is mutable and can change unexpectedly. Pin to a specific version.',
-    fix: 'Pin to specific version: FROM node:20-alpine instead of FROM node:latest',
+    fix: 'Pin to specific version: FROM node:24-alpine instead of FROM node:latest',
   },
   {
     rule: 'DOCKER_ADD_REMOTE',
@@ -70,26 +70,18 @@ export const DOCKERFILE_PATTERNS = [
 // CONFIG FILE PATTERNS
 // =============================================================================
 
-const CONFIG_PATTERNS = [
+export const CONFIG_PATTERNS = [
   // ── Security Headers ───────────────────────────────────────────────────────
-  {
-    rule: 'MISSING_CSP',
-    title: 'Missing Content-Security-Policy',
-    regex: /headers\s*(?::|=)\s*\[/g,
-    severity: 'medium',
-    cwe: 'CWE-693',
-    owasp: 'A05:2021',
-    confidence: 'low',
-    description: 'No Content-Security-Policy header detected. CSP prevents XSS and data injection.',
-    fix: "Add Content-Security-Policy header: \"default-src 'self'; script-src 'self'\"",
-  },
+  // NOTE: MISSING_CSP is intentionally NOT a line pattern — absence of a
+  // header cannot be proven per-line. It is checked structurally in
+  // checkMissingCsp() (headers configured but no CSP anywhere in the file).
   {
     rule: 'CORS_WILDCARD',
     title: 'CORS Wildcard Origin',
     regex: /(?:Access-Control-Allow-Origin|origin)\s*[:=]\s*['"]?\*['"]?/g,
     severity: 'high',
     cwe: 'CWE-942',
-    owasp: 'A05:2021',
+    owasp: 'A02:2025',
     description: 'CORS wildcard (*) allows any origin. Use specific trusted origins.',
     fix: 'Replace * with specific origins: ["https://yourdomain.com"]',
   },
@@ -99,7 +91,7 @@ const CONFIG_PATTERNS = [
     regex: /credentials\s*:\s*true.*origin\s*:\s*true|origin\s*:\s*true.*credentials\s*:\s*true/g,
     severity: 'critical',
     cwe: 'CWE-942',
-    owasp: 'A05:2021',
+    owasp: 'A02:2025',
     description: 'CORS with credentials: true and origin: true reflects any origin, enabling credential theft.', // praxis-ignore CORS_CREDENTIALS_WILDCARD — detector description text
     fix: 'Use a specific origin allowlist when credentials: true', // praxis-ignore CORS_CREDENTIALS_WILDCARD — detector fix-text
   },
@@ -394,7 +386,7 @@ const CONFIG_PATTERNS = [
     regex: /(?:DEBUG|debug)\s*[:=]\s*(?:true|True|1|['"]true['"])/g,
     severity: 'high',
     cwe: 'CWE-215',
-    owasp: 'A05:2021',
+    owasp: 'A02:2025',
     confidence: 'medium',
     description: 'Debug mode exposes stack traces, internal state, and sensitive information.',
     fix: 'Set DEBUG=false in production. Use environment-specific config.',
@@ -405,7 +397,7 @@ const CONFIG_PATTERNS = [
     regex: /(?:stack|stackTrace|err\.message|error\.message|traceback)\s*(?:\)|,)/g,
     severity: 'medium',
     cwe: 'CWE-209',
-    owasp: 'A05:2021',
+    owasp: 'A02:2025',
     confidence: 'low',
     description: 'Exposing stack traces or detailed errors in responses leaks internal information.',
     fix: 'Log errors server-side. Return generic error messages to clients.',
@@ -418,7 +410,7 @@ const CONFIG_PATTERNS = [
     regex: /fmt\.Sprintf\s*\(\s*["'](?:SELECT|INSERT|UPDATE|DELETE)\s+[^"']*%/gi,
     severity: 'critical',
     cwe: 'CWE-89',
-    owasp: 'A03:2021',
+    owasp: 'A05:2025',
     description: 'Go SQL query built with fmt.Sprintf enables SQL injection. Use parameterized queries.',
     fix: 'Use db.Query("SELECT * FROM users WHERE id = $1", id)',
   },
@@ -428,7 +420,7 @@ const CONFIG_PATTERNS = [
     regex: /template\.HTML\s*\(/g,
     severity: 'high',
     cwe: 'CWE-79',
-    owasp: 'A03:2021',
+    owasp: 'A05:2025',
     description: 'template.HTML() marks content as safe, bypassing Go HTML template escaping.',
     fix: 'Avoid template.HTML() with user input. Let html/template auto-escape.',
   },
@@ -473,7 +465,7 @@ export class ConfigAuditor extends BaseAgent {
   }
 
   async analyze(context) {
-    const { rootPath, files, recon } = context;
+    const { rootPath, files } = context;
     let findings = [];
 
     // ── Scan Dockerfiles ──────────────────────────────────────────────────────
@@ -561,6 +553,7 @@ export class ConfigAuditor extends BaseAgent {
     });
     for (const file of configFiles) {
       findings = findings.concat(this.scanFileWithPatterns(file, CONFIG_PATTERNS));
+      findings = findings.concat(this.checkMissingCsp(file));
     }
 
     // ── Scan all code files for general config issues ─────────────────────────
@@ -581,13 +574,44 @@ export class ConfigAuditor extends BaseAgent {
   }
 
   /**
+   * Structural CSP check: the config declares a headers array (Next.js
+   * `headers()`, vercel.json/netlify headers) but never sets a
+   * Content-Security-Policy anywhere in the file.
+   */
+  checkMissingCsp(filePath) {
+    const content = this.readFile(filePath);
+    if (!content) return [];
+    const headersLineIdx = content.split('\n').findIndex(l => /headers\s*[:=]\s*\[/.test(l) || /\[\[headers\]\]/.test(l) || /"headers"\s*:/.test(l));
+    if (headersLineIdx === -1) return [];
+    // Commented-out CSP mentions must not suppress the finding.
+    const uncommented = content.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+    if (/content-security-policy/i.test(uncommented)) return [];
+    return [createFinding({
+      file: filePath,
+      line: headersLineIdx + 1,
+      severity: 'medium',
+      category: 'config',
+      rule: 'MISSING_CSP',
+      title: 'Missing Content-Security-Policy',
+      description: 'Security headers are configured but no Content-Security-Policy is set anywhere in this file. CSP prevents XSS and data injection.',
+      matched: 'headers configured without Content-Security-Policy',
+      // Single-file heuristic: CSP may be set in middleware/other files, so
+      // this stays low-confidence rather than a definitive medium finding.
+      confidence: 'low',
+      cwe: 'CWE-693',
+      owasp: 'A02:2025',
+      fix: "Add Content-Security-Policy header: \"default-src 'self'; script-src 'self'\"",
+    })];
+  }
+
+  /**
    * Check if a Dockerfile has a USER instruction before CMD/ENTRYPOINT.
    */
   checkDockerfileUser(filePath) {
     const content = this.readFile(filePath);
     if (!content) return [];
 
-    const hasUser = /^USER\s+(?!root)\S+/m.test(content);
+    const hasUser = /^USER\s+(?!root\b|0\b)\S+/m.test(content);
     const hasCmd = /^(?:CMD|ENTRYPOINT)\s+/m.test(content);
 
     if (hasCmd && !hasUser) {

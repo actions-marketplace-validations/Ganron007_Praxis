@@ -28,7 +28,7 @@ const APPLIED = {
     { title: 'Command injection', line: 22, severity: 'critical', rule: 'CMD_INJECTION' },
     { title: 'Hardcoded key', line: 10, severity: 'critical', rule: 'AWS_KEY_HARDCODED' },
   ],
-  plan: { summary: 'sanitise input', files: [{ path: 'src/server.js', edits: [{ line: 22, original: 'a', replacement: 'b' }] }] },
+  plan: { summary: 'sanitise input', files: [{ path: 'src/server.js', _afterHash: 'a'.repeat(64), edits: [{ line: 22, original: 'a', replacement: 'b' }] }] },
   verified: true,
   verificationClass: 'pass',
   branch: 'praxis/fix-1',
@@ -39,7 +39,7 @@ const APPLIED_UNVERIFIED = {
   timestamp: '2026-08-20T11:00:00.000Z',
   file: 'src/api.js',
   findings: [{ title: 'Missing rate limit', line: 88, severity: 'medium', rule: 'NO_RATE_LIMIT' }],
-  plan: { summary: 'add limit', files: [{ path: 'src/api.js', append: '\n// rate limit\n' }] },
+  plan: { summary: 'add limit', files: [{ path: 'src/api.js', _afterHash: 'b'.repeat(64), append: '\n// rate limit\n' }] },
   verified: false,
 };
 
@@ -74,13 +74,18 @@ after(() => {
 // =============================================================================
 
 describe('fix-ledger — reversibility', () => {
-  it('is reversible when the plan records line edits', () => {
-    assert.equal(isReversible({ files: [{ path: 'a.js', edits: [{ line: 1, original: 'x', replacement: 'y' }] }] }), true);
+  const hash = 'a'.repeat(64);
+  it('is reversible when the plan records line edits and an afterHash', () => {
+    assert.equal(isReversible({ files: [{ path: 'a.js', _afterHash: hash, edits: [{ line: 1, original: 'x', replacement: 'y' }] }] }), true);
   });
 
-  it('is reversible for a created file or an append', () => {
-    assert.equal(isReversible({ files: [{ path: 'a.js', create: true }] }), true);
-    assert.equal(isReversible({ files: [{ path: 'a.js', append: 'text' }] }), true);
+  it('is reversible for a created file or an append with an afterHash', () => {
+    assert.equal(isReversible({ files: [{ path: 'a.js', _afterHash: hash, create: true }] }), true);
+    assert.equal(isReversible({ files: [{ path: 'a.js', _afterHash: hash, append: 'text' }] }), true);
+  });
+
+  it('refuses unhashed plans', () => {
+    assert.equal(isReversible({ files: [{ path: 'a.js', edits: [{ find: 'x', replace: 'y' }] }] }), false);
   });
 
   it('is not reversible without a usable plan', () => {

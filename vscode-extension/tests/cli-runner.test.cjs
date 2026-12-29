@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { runCli } = require('../out/cli-runner.js');
+const { runCli, pickWindowsCommand } = require('../out/cli-runner.js');
 const { escapeHtml, reportSeverity } = require('../out/report-utils.js');
 const vm = require('node:vm');
 
@@ -55,6 +55,61 @@ test('current-file command scans the workspace and assigns only matching diagnos
   assert.equal(diagnostics[0].target, uri);
   assert.equal(diagnostics[0].values.length, 1);
   assert.equal(diagnostics[0].values[0].code, 'INJ-EVAL');
+});
+
+test('pickWindowsCommand prefers .cmd/.exe shims over extensionless POSIX shims', () => {
+  assert.equal(pickWindowsCommand(['C:\\npm\\praxis', 'C:\\npm\\praxis.cmd']), 'C:\\npm\\praxis.cmd');
+  assert.equal(pickWindowsCommand(['C:\\npm\\praxis.cmd', 'C:\\npm\\praxis']), 'C:\\npm\\praxis.cmd');
+  assert.equal(pickWindowsCommand(['C:\\npm\\praxis']), 'C:\\npm\\praxis');
+  assert.equal(pickWindowsCommand([]), '');
+});
+
+test('save-triggered scans debounce and incomplete scans warn', async () => {
+  const root = path.resolve('workspace with spaces');
+  const uri = { fsPath: path.join(root, 'src/app.js'), toString: () => 'file:///ws/src/app.js' };
+  const disposable = { dispose() {} };
+  const warnings = [];
+  let saveHandler = null;
+  let cliCalls = 0;
+  const vscode = {
+    languages: {
+      createDiagnosticCollection: () => ({ ...disposable, set() {}, delete() {}, clear() {} }),
+      registerCodeActionsProvider: () => disposable,
+    },
+    window: {
+      createStatusBarItem: () => ({ ...disposable, show() {} }),
+      activeTextEditor: { document: { uri } },
+      showWarningMessage: (m) => { warnings.push(m); },
+      showInformationMessage: () => {},
+      showErrorMessage: () => {},
+    },
+    commands: { registerCommand: () => disposable },
+    workspace: {
+      getWorkspaceFolder: () => ({ uri: { fsPath: root } }),
+      getConfiguration: () => ({ get: (k) => k === 'autoScanOnSave' ? true : undefined }),
+      onDidSaveTextDocument: (fn) => { saveHandler = fn; return disposable; },
+    },
+    StatusBarAlignment: { Left: 1 }, DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2 },
+    CodeActionKind: { QuickFix: 'quickfix' },
+    Range: class { constructor(start) { this.start = start; } },
+    Diagnostic: class { constructor(range, message, severity) { Object.assign(this, { range, message, severity }); } },
+  };
+  const moduleExports = {};
+  const source = fs.readFileSync(path.join(__dirname, '../out/extension.js'), 'utf8');
+  vm.runInNewContext(source, {
+    exports: moduleExports,
+    setTimeout, clearTimeout, console,
+    require: name => name === 'vscode' ? vscode : name === './cli-runner' ? {
+      runCli: async () => { cliCalls++; return { stdout: JSON.stringify({ findings: [], scanComplete: false, scanErrors: [{ agent: 'X' }] }) }; },
+    } : require(name === './report-utils' ? '../out/report-utils.js' : name),
+  });
+  moduleExports.activate({ subscriptions: [] });
+  saveHandler({ uri });
+  saveHandler({ uri });
+  saveHandler({ uri });
+  await new Promise(r => setTimeout(r, 1100));
+  assert.equal(cliCalls, 1, 'rapid saves must debounce into one scan');
+  assert.ok(warnings.some(w => /incomplete/.test(w)), `incomplete scan must warn, got: ${warnings.join(';')}`);
 });
 
 test('report content is escaped and severity cannot become an HTML attribute', () => {
@@ -123,4 +178,48 @@ test('default npx receives literal argv and forbids automatic package installati
     process.env.PATH = previousPath;
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('PraxisCodeActionProvider inserts allowlisted language comments and skips json/css/duplicates', () => {
+  let codeActionProvider;
+  const disposable = { dispose() {} };
+  const makeDoc = (languageId, lines) => ({
+    uri: { fsPath: `/ws/file.${languageId}` },
+    languageId,
+    lineCount: lines.length,
+    lineAt: idx => ({ text: lines[idx], range: { end: { line: idx, character: lines[idx].length } } }),
+  });
+
+  const diag = { source: 'Praxis', code: 'TEST_RULE', range: { start: { line: 0 }, intersection: () => true } };
+  const vscode = {
+    languages: {
+      createDiagnosticCollection: () => ({ ...disposable, set() {}, delete() {}, clear() {} }),
+      registerCodeActionsProvider: (_sel, provider) => { codeActionProvider = provider; return disposable; },
+      getDiagnostics: () => [diag],
+    },
+    window: { createStatusBarItem: () => ({ ...disposable, show() {} }) },
+    commands: { registerCommand: () => disposable },
+    workspace: { getConfiguration: () => ({ get: () => undefined }), onDidSaveTextDocument: () => disposable },
+    StatusBarAlignment: { Left: 1 },
+    DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2 },
+    CodeActionKind: { QuickFix: 'quickfix' },
+    CodeAction: class { constructor(title, kind) { this.title = title; this.kind = kind; } },
+    WorkspaceEdit: class { constructor() { this.inserts = []; } insert(uri, pos, text) { this.inserts.push({ uri, pos, text }); } },
+  };
+
+  const moduleExports = {};
+  const source = fs.readFileSync(path.join(__dirname, '../out/extension.js'), 'utf8');
+  vm.runInNewContext(source, {
+    exports: moduleExports,
+    require: name => name === 'vscode' ? vscode : name === './cli-runner' ? { runCli: async () => ({ stdout: '{}' }) } : require(name === './report-utils' ? '../out/report-utils.js' : name),
+  });
+  moduleExports.activate({ subscriptions: [] });
+
+  assert.equal(codeActionProvider.provideCodeActions(makeDoc('python', ['x = 1']), diag.range)[0].edit.inserts[0].text, ' # praxis-ignore');
+  assert.equal(codeActionProvider.provideCodeActions(makeDoc('sql', ['SELECT *']), diag.range)[0].edit.inserts[0].text, ' -- praxis-ignore');
+  assert.equal(codeActionProvider.provideCodeActions(makeDoc('javascript', ['eval(x)']), diag.range)[0].edit.inserts[0].text, ' // praxis-ignore');
+  assert.equal(codeActionProvider.provideCodeActions(makeDoc('html', ['<div>']), diag.range)[0].edit.inserts[0].text, ' <!-- praxis-ignore -->');
+  assert.equal(codeActionProvider.provideCodeActions(makeDoc('json', ['{"a":1}']), diag.range).length, 0);
+  assert.equal(codeActionProvider.provideCodeActions(makeDoc('css', ['body{}']), diag.range).length, 0);
+  assert.equal(codeActionProvider.provideCodeActions(makeDoc('javascript', ['eval(x) // praxis-ignore']), diag.range).length, 0);
 });

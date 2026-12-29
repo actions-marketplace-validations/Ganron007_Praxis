@@ -7,7 +7,15 @@ the VS Code extension.
 ## Prepare
 
 1. Choose the CLI patch version and update `package.json`, both root lockfile
-   version fields, and `docs/RELEASE-<version>.md`.
+   version fields, and `docs/RELEASE-<version>.md`. At each major release,
+   delete superseded `docs/RELEASE-1.*.md` files so exactly one
+   `RELEASE-<current>.md` remains in `docs/` (older release notes stay
+   available via their GitHub releases and git history); README links only
+   the current release. Audit `assets/praxis-architecture.svg` against the
+   shipped architecture in the same pass (a pin test in
+   `cli/__tests__/core.test.js` guards its counts/geometry).
+   `CHANGELOG.md`/`AGENTS.md` are gitignored local-only maintainer files and
+   are synced locally but never committed or packed.
 2. Update public examples to the intended Action tag. Keep independently
    versioned integrations consistent with their own manifests and lockfiles.
 3. Run `npm ci` and `npm run release:check`. This checks CLI tests, lint,
@@ -21,14 +29,16 @@ the VS Code extension.
 ## GitHub and Marketplace
 
 1. Commit the complete release and push it. Wait for CI to pass on that exact
-   commit, including all four Node versions, determinism, package/editor checks,
-   and the local Action smoke test.
-2. Create an annotated immutable version tag, such as `v1.2.4`, on that commit.
+   commit, including the Linux Node 24/26 and Windows Node 24 matrix legs,
+   determinism, package/editor checks, and the local Action smoke test.
+2. Create an annotated immutable version tag, such as `v3.0.0`, on that commit.
    Never replace a previously published version tag with different source.
 3. Pack the committed source with `npm pack`. Attach the tarball and its SHA-256
    checksum to the GitHub release, using the reviewed release notes.
-4. Advance the floating `v1` Action tag deliberately to the same commit. Check
-   the prior remote value first and protect the update against concurrent changes.
+4. Advance the floating major Action tag deliberately to the same commit
+   (`v2` for the 2.x line; the previous major's floating tag stays pinned at
+   its last release). Check the prior remote value first and protect the
+   update against concurrent changes.
 5. Verify the release, version tag, floating tag, assets, and successful CI all
    refer to the reviewed source. Consumers can use the exact version tag or
    commit instead of the floating tag.
@@ -38,7 +48,7 @@ the VS Code extension.
 The maintainer publishes npm separately from the same clean, committed checkout:
 
 ```bash
-git checkout v1.2.4
+git checkout v3.0.0
 npm ci
 npm publish
 ```

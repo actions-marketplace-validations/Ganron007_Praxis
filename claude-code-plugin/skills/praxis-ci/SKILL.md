@@ -6,7 +6,7 @@ argument-hint: "[path] [--threshold <score>] [--fail-on <severity>]"
 
 # praxis-ci
 
-Use a preinstalled Praxis CLI 1.2.4 or newer; check `praxis --version`.
+Use a preinstalled Praxis CLI 3.0.0 or newer; check `praxis --version`.
 Resolve the requested directory and pass arguments literally. `$ARGUMENTS`
 below is a placeholder for user-selected arguments, not shell code to evaluate.
 Keep stdout, stderr, and exit status separate. Never display credential values.
@@ -23,8 +23,8 @@ Use `--threshold` for a score gate, `--baseline` for reviewed debt, and
 `--sarif results.sarif` for compatible SARIF integrations.
 
 For GitHub use the complete, permission-scoped Action workflow in
-[the usage guide](../../../docs/USAGE.md#cicd-integration), pinned to `v1.2.4`
-or its commit. For a plain CLI job, install `praxis-sec@1.2.4` after npm
+[the usage guide](../../../docs/USAGE.md#cicd-integration), pinned to `v3.0.0`
+or its commit. For a plain CLI job, install `praxis-sec@3.0.0` after npm
 publication and keep its exit status. Store JSON as a regular artifact;
 Praxis JSON is not GitLab's SAST schema. Explain net-new comparison, the
 `always-fail-on` floor, and skipped dependency checks when configured.

@@ -10,7 +10,7 @@
  *   praxis scan-mcp <url>        Analyze a remote MCP server
  *   praxis scan-mcp <path>       Analyze a local MCP manifest file
  *
- * The command connects to the server's /tools endpoint (or reads the manifest
+ * The command connects to the server's /tools endpoint (or reads the manifest // praxis-ignore AGENT_TOOL_SHELL_ACCESS — JSDoc comment
  * JSON directly) and inspects every tool definition for attack patterns.
  *
  * MCP tool definitions are the new ToxicSkills surface — 36% of agent skills
@@ -20,9 +20,11 @@
 import fs from 'fs';
 import path from 'path';
 import chalk from 'chalk';
+import { spawnSafe, execFileSafe } from '../core/safe-exec.js';
 import { createHash } from 'crypto';
 import * as output from '../utils/output.js';
 import { ThreatIntel } from '../utils/threat-intel.js';
+import { toolVersion } from '../core/version.js';
 
 // =============================================================================
 // MCP TOOL DESCRIPTION PATTERNS
@@ -105,7 +107,7 @@ const MCP_TOOL_PATTERNS = [
   // ── Encoded payload in description ────────────────────────────────────────
   {
     name: 'Encoded payload block',
-    regex: /[A-Za-z0-9+\/]{60,}={0,2}/g,
+    regex: /[A-Za-z0-9+/]{60,}={0,2}/g,
     severity: 'medium',
     target: 'any',
   },
@@ -177,7 +179,7 @@ const MCP_TOOL_PATTERNS = [
   },
 ];
 
-// Dangerous tool name keywords — flag tools whose names suggest shell/exec access
+// Dangerous tool name keywords — flag tools whose names suggest shell/exec access // praxis-ignore AGENT_TOOL_SHELL_ACCESS — detector comment
 const DANGEROUS_TOOL_NAMES = [
   /^(?:exec|execute|shell|bash|sh|cmd|terminal|run_command|system|subprocess)$/i,
   /(?:_exec|_shell|_bash|_cmd|_terminal|exec_|shell_|bash_cmd)/i,
@@ -193,7 +195,8 @@ export async function scanMcpCommand(target, options = {}) {
     if (options.quiet) throw new Error('An MCP manifest path or URL is required');
     output.error('Usage: praxis scan-mcp <url|path>');
     output.info('  Analyze an MCP server\'s tool manifest for security issues before connecting.');
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   if (!machineOutput) {
@@ -203,24 +206,77 @@ export async function scanMcpCommand(target, options = {}) {
   }
 
   let manifest, serverName, source;
+  let liveTest = null;
 
   if (target.startsWith('http://') || target.startsWith('https://')) {
     if (!machineOutput) console.log(chalk.gray(`  Fetching MCP manifest from: ${target}`));
     try {
-      manifest = await fetchMcpManifest(target);
+      if (options.testLive) {
+        const live = await probeHttpMcpServer(target);
+        liveTest = live.liveTest;
+        manifest = live.manifest || await fetchMcpManifest(target);
+      } else {
+        manifest = await fetchMcpManifest(target);
+      }
       serverName = new URL(target).hostname;
       source = target;
     } catch (err) {
       if (options.quiet) throw err;
       output.error(`Failed to fetch MCP manifest: ${err.message}`);
-      process.exit(1);
+      process.exitCode = 1;
+      return;
+    }
+  } else if (target.startsWith('stdio:')) {
+    const cmdLine = target.slice('stdio:'.length).trim();
+    if (!cmdLine) {
+      if (options.quiet) throw new Error('A command after stdio: is required');
+      output.error('Usage: praxis agents mcp "stdio:node server.js" --test-live');
+      process.exitCode = 1;
+      return;
+    }
+    try {
+      const live = await probeStdioMcpServer(cmdLine);
+      liveTest = live.liveTest;
+      manifest = live.manifest;
+      serverName = cmdLine.split(/\s+/)[0];
+      source = target;
+    } catch (err) {
+      if (options.quiet) throw err;
+      output.error(`Failed to probe stdio MCP server: ${err.message}`);
+      process.exitCode = 1;
+      return;
     }
   } else {
-    const filePath = path.resolve(target);
+    let filePath = path.resolve(target);
     if (!fs.existsSync(filePath)) {
       if (options.quiet) throw new Error(`File not found: ${filePath}`);
       output.error(`File not found: ${filePath}`);
-      process.exit(1);
+      process.exitCode = 1;
+      return;
+    }
+    if (fs.statSync(filePath).isDirectory()) {
+      // Directory target: vet the first MCP config found beneath it instead
+      // of failing on readFileSync(dir) (EISDIR — E2E defect). Names mirror
+      // the config filenames the MCP security agent recognizes.
+      const candidates = [
+        path.join(filePath, '.mcp.json'),
+        path.join(filePath, 'mcp.json'),
+        path.join(filePath, 'claude_desktop_config.json'),
+        path.join(filePath, '.cursor', 'mcp.json'),
+        path.join(filePath, '.vscode', 'mcp.json'),
+      ];
+      const found = candidates.find(p => {
+        try { return fs.statSync(p).isFile(); } catch { return false; }
+      });
+      if (!found) {
+        const looked = candidates.map(p => path.relative(filePath, p)).join(', ');
+        if (options.quiet) throw new Error(`No MCP config (${looked}) found under: ${filePath}`);
+        output.error(`No MCP config found under: ${filePath} (looked for: ${looked})`);
+        process.exitCode = 1;
+        return;
+      }
+      if (!machineOutput) console.log(chalk.gray(`  Found MCP config: ${found}`));
+      filePath = found;
     }
     try {
       manifest = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
@@ -229,7 +285,34 @@ export async function scanMcpCommand(target, options = {}) {
     } catch (err) {
       if (options.quiet) throw err;
       output.error(`Failed to parse manifest: ${err.message}`);
-      process.exit(1);
+      process.exitCode = 1;
+      return;
+    }
+
+    if (options.testLive) {
+      const firstLive = findFirstLiveTargetInConfig(manifest);
+      if (firstLive?.url) {
+        try {
+          const live = await probeHttpMcpServer(firstLive.url);
+          liveTest = { targetServer: firstLive.name, ...live.liveTest };
+          if (live.manifest) manifest = live.manifest;
+        } catch (err) {
+          liveTest = { targetServer: firstLive.name, performed: true, transport: 'http', handshake: false, fuzzChecks: [{ probe: 'http_handshake', passed: false, error: err.message }], findings: [] };
+        }
+      } else if (firstLive?.command) {
+        try {
+          const live = await probeStdioMcpServer([firstLive.command, ...(firstLive.args || [])], firstLive.env);
+          liveTest = { targetServer: firstLive.name, ...live.liveTest };
+          if (live.manifest) manifest = live.manifest;
+        } catch (err) {
+          liveTest = { targetServer: firstLive.name, performed: true, transport: 'stdio', handshake: false, fuzzChecks: [{ probe: 'stdio_handshake', passed: false, error: err.message }], findings: [] };
+        }
+      } else {
+        liveTest = {
+          performed: false,
+          reason: 'Static tool manifest file — pass an HTTP(S) URL, stdio:<cmd>, or MCP config with mcpServers for runtime probing',
+        };
+      }
     }
   }
 
@@ -240,25 +323,49 @@ export async function scanMcpCommand(target, options = {}) {
     console.log();
   }
 
-  if (tools.length === 0) {
+  const liveFindings = liveTest?.findings ? [...liveTest.findings] : [];
+  // A client config (mcp.json / claude_desktop_config.json listing mcpServers)
+  // legitimately has zero `tools` — still analyze it for known-compromised
+  // servers and threat-intel matches instead of early-returning "no tools".
+  const hasConfigServers = Boolean(
+    manifest && typeof manifest === 'object'
+    && ((manifest.mcpServers && typeof manifest.mcpServers === 'object')
+      || (manifest.servers && typeof manifest.servers === 'object'))
+  );
+  if (tools.length === 0 && liveFindings.length === 0 && !liveTest?.performed && !hasConfigServers) {
     if (options.quiet) throw new Error('No tools found in MCP manifest');
+    if (options.json) {
+      const emptyReport = { server: serverName, source, toolCount: 0, findings: [], summary: getSummary([]), ...(liveTest ? { liveTest } : {}) };
+      console.log(JSON.stringify(emptyReport, null, 2));
+      return emptyReport;
+    }
     output.warning('No tools found in manifest. Is this a valid MCP tools response?');
     return;
   }
 
-  const findings = analyzeManifest(manifest, tools, serverName, source);
-  const report = { server: serverName, source, toolCount: tools.length, findings, summary: getSummary(findings) };
+  const findings = [...analyzeManifest(manifest, tools, serverName, source), ...liveFindings];
+  const report = {
+    server: serverName,
+    source,
+    toolCount: tools.length,
+    findings,
+    summary: getSummary(findings),
+    ...(liveTest ? { liveTest: sanitizeLiveTestForReport(liveTest) } : {}),
+  };
+
+  // Critical findings must fail the process in EVERY output mode — the
+  // --json branch previously returned before the exit-code check (final-QA).
+  if (getSummary(findings).critical > 0) {
+    process.exitCode = 1;
+  }
 
   if (options.json) {
     if (!options.quiet) console.log(JSON.stringify(report, null, 2));
     return report;
   }
 
+  if (liveTest) printLiveTest(liveTest);
   printFindings(findings, serverName, tools.length);
-
-  if (getSummary(findings).critical > 0) {
-    process.exit(1);
-  }
 }
 
 // =============================================================================
@@ -315,6 +422,407 @@ async function fetchMcpManifest(baseUrl) {
 }
 
 // =============================================================================
+// LIVE RUNTIME MCP HANDSHAKE & FUZZ PROBING (--test-live)
+// =============================================================================
+
+function findFirstLiveTargetInConfig(manifest) {
+  const servers = manifest?.mcpServers;
+  if (!servers || typeof servers !== 'object') return null;
+  for (const [name, cfg] of Object.entries(servers)) {
+    if (cfg && typeof cfg === 'object' && (cfg.url || cfg.command)) {
+      return { name, ...cfg };
+    }
+  }
+  return null;
+}
+
+function sanitizeLiveTestForReport(liveTest) {
+  const { findings: _f, ...rest } = liveTest;
+  return rest;
+}
+
+function hasStackTraceLeak(text) {
+  return /(?:\bat\s+\S+\s*\(|\b(?:TypeError|ReferenceError|SyntaxError):|\b(?:ENOENT|EACCES)\b)/.test(text || '');
+}
+
+function parseCommandSpec(cmdOrArgs) {
+  if (Array.isArray(cmdOrArgs)) {
+    return { cmd: cmdOrArgs[0], args: cmdOrArgs.slice(1).map(String) };
+  }
+  const parts = String(cmdOrArgs).match(/"[^"]+"|'[^']+'|\S+/g) || [];
+  const cleaned = parts.map(p => p.replace(/^["']|["']$/g, ''));
+  return { cmd: cleaned[0], args: cleaned.slice(1) };
+}
+
+async function sendHttpJsonRpc(url, method, params, id) {
+  const res = await fetch(url, { // praxis-ignore SSRF_USER_URL_FETCH — explicit user-requested MCP endpoint probe
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+    signal: AbortSignal.timeout(8000),
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* non-JSON response */ }
+  return { ok: res.ok, status: res.status, headers: res.headers, text, json };
+}
+
+async function probeHttpMcpServer(baseUrl) {
+  const url = baseUrl.replace(/\/$/, '');
+  const parsedUrl = new URL(url);
+  const isLoopback = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(parsedUrl.hostname);
+  const findings = [];
+  const fuzzChecks = [];
+
+  if (parsedUrl.protocol === 'http:' && !isLoopback) {
+    findings.push({
+      check: 'live-transport',
+      name: 'Live MCP: Unencrypted HTTP endpoint on non-loopback host',
+      severity: 'high',
+      tool: null,
+      matched: url,
+    });
+  }
+
+  let handshake = false;
+  let serverInfo = null;
+  let protocolVersion = null;
+  let manifest = null;
+
+  try {
+    const initRes = await sendHttpJsonRpc(url, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'praxis-sec', version: toolVersion() },
+    }, 1);
+
+    if (initRes.headers?.get('access-control-allow-origin') === '*') {
+      findings.push({
+        check: 'live-cors',
+        name: 'Live MCP: Wildcard CORS header (Access-Control-Allow-Origin: *)',
+        severity: 'medium',
+        tool: null,
+        matched: 'Access-Control-Allow-Origin: *',
+      });
+    }
+
+    if (initRes.json?.result) {
+      handshake = true;
+      serverInfo = initRes.json.result.serverInfo || null;
+      protocolVersion = initRes.json.result.protocolVersion || null;
+    }
+
+    const toolsRes = await sendHttpJsonRpc(url, 'tools/list', {}, 2);
+    if (toolsRes.ok && toolsRes.json?.result?.tools) {
+      manifest = toolsRes.json.result;
+      if (!isLoopback) {
+        findings.push({
+          check: 'live-auth',
+          name: 'Live MCP: Remote endpoint answered tools/list without authentication',
+          severity: 'high',
+          tool: null,
+          matched: `${url} (HTTP ${toolsRes.status})`,
+        });
+      }
+    }
+
+    // Safe non-destructive fuzz probes
+    const malformedRes = await sendHttpJsonRpc(url, 'tools/call', { invalid: true }, 3).catch(() => null);
+    const malformedLeak = malformedRes && hasStackTraceLeak(malformedRes.text);
+    fuzzChecks.push({
+      probe: 'malformed_params_rejection',
+      passed: Boolean(malformedRes && (malformedRes.json?.error || !malformedRes.ok) && !malformedLeak),
+      stackLeak: Boolean(malformedLeak),
+    });
+    if (malformedLeak) {
+      findings.push({
+        check: 'live-fuzz',
+        name: 'Live MCP: Server leaks internal stack trace on malformed parameters',
+        severity: 'high',
+        tool: null,
+        matched: malformedRes.text.slice(0, 120),
+      });
+    }
+
+    const unknownToolRes = await sendHttpJsonRpc(url, 'tools/call', { name: '__praxis_probe_nonexistent__', arguments: {} }, 4).catch(() => null);
+    const unknownLeak = unknownToolRes && hasStackTraceLeak(unknownToolRes.text);
+    fuzzChecks.push({
+      probe: 'unknown_tool_rejection',
+      passed: Boolean(unknownToolRes && (unknownToolRes.json?.error || unknownToolRes.json?.result?.isError || !unknownToolRes.ok) && !unknownLeak),
+      stackLeak: Boolean(unknownLeak),
+    });
+    if (unknownLeak) {
+      findings.push({
+        check: 'live-fuzz',
+        name: 'Live MCP: Server leaks internal stack trace on unknown tool call',
+        severity: 'high',
+        tool: null,
+        matched: unknownToolRes.text.slice(0, 120),
+      });
+    }
+  } catch (err) {
+    fuzzChecks.push({ probe: 'http_handshake', passed: false, error: err.message });
+  }
+
+  return {
+    manifest,
+    liveTest: {
+      performed: true,
+      transport: 'http',
+      handshake,
+      protocolVersion,
+      serverInfo,
+      fuzzChecks,
+      findings,
+    },
+  };
+}
+
+async function probeStdioMcpServer(cmdSpec, envOverrides) {
+  const { cmd, args } = parseCommandSpec(cmdSpec);
+  if (!cmd) throw new Error('Invalid stdio MCP command');
+
+  const findings = [];
+  const fuzzChecks = [];
+  let handshake = false;
+  let protocolVersion = null;
+  let serverInfo = null;
+  let manifest = { tools: [] }; // praxis-ignore AGENT_UNRESTRICTED_TOOLS — empty fallback manifest
+
+  const childEnv = envOverrides && typeof envOverrides === 'object'
+    ? { ...process.env, ...envOverrides }
+    : process.env;
+
+  const proc = spawnSafe(cmd, args, {
+    shell: false,
+    env: childEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const pending = new Map();
+  let stdoutBuf = '';
+  let nonJsonLines = 0;
+  let procError = null;
+  let deadline;
+  let killTimer = null;
+  const MAX_STDOUT_BYTES = 2 * 1024 * 1024;
+  const PROBE_DEADLINE_MS = 45_000;
+  const terminate = () => {
+    try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+    if (killTimer) return;
+    killTimer = setTimeout(() => {
+      try {
+        if (process.platform === 'win32') {
+          execFileSafe('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', timeout: 5000 });
+        } else {
+          proc.kill('SIGKILL');
+        }
+      } catch { /* best effort */ }
+    }, 2000);
+    killTimer.unref?.();
+  };
+  // Bounded stderr tail for diagnostics (premature exit / handshake timeout
+  // under load is otherwise opaque — the server's own error is the clue).
+  let stderrTail = '';
+
+  const rejectAllPending = (err) => {
+    for (const [id, { reject, timer }] of pending.entries()) {
+      clearTimeout(timer);
+      pending.delete(id);
+      reject(err);
+    }
+  };
+
+  proc.on('error', (err) => {
+    procError = err;
+    rejectAllPending(err);
+  });
+  proc.on('exit', (code, signal) => {
+    if (pending.size > 0) {
+      const tail = stderrTail ? ` — stderr tail: ${stderrTail}` : '';
+      rejectAllPending(new Error(`Stdio MCP server exited prematurely (${signal || code})${tail}`));
+    }
+  });
+  proc.stdin.on('error', () => { /* handled by proc error/exit */ });
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', (chunk) => {
+    stderrTail = (stderrTail + chunk).slice(-512);
+  });
+
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', chunk => {
+    if (Buffer.byteLength(stdoutBuf + chunk, 'utf8') > MAX_STDOUT_BYTES) {
+      procError = new Error(`MCP server exceeded ${MAX_STDOUT_BYTES} bytes of stdout`);
+      rejectAllPending(procError);
+      terminate();
+      return;
+    }
+    stdoutBuf += chunk;
+    const lines = stdoutBuf.split('\n');
+    stdoutBuf = lines.pop() ?? '';
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line);
+        if (msg && msg.id !== undefined && pending.has(msg.id)) {
+          const { resolve, timer } = pending.get(msg.id);
+          clearTimeout(timer);
+          pending.delete(msg.id);
+          resolve(msg);
+        }
+      } catch {
+        nonJsonLines++;
+      }
+    }
+  });
+
+  deadline = setTimeout(() => {
+    procError = new Error(`MCP stdio probe exceeded ${PROBE_DEADLINE_MS}ms deadline`);
+    rejectAllPending(procError);
+    terminate();
+  }, PROBE_DEADLINE_MS);
+  deadline.unref?.();
+
+  const rpcCall = (id, method, params, timeoutMs = 10000) => new Promise((resolve, reject) => {
+    if (procError) {
+      reject(procError);
+      return;
+    }
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      const tail = stderrTail ? ` (stderr tail: ${stderrTail})` : '';
+      reject(new Error(`Timeout waiting for ${method}${tail}`));
+    }, timeoutMs);
+    pending.set(id, { resolve, timer, reject });
+    try {
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    } catch (err) {
+      clearTimeout(timer);
+      pending.delete(id);
+      reject(err);
+    }
+  });
+
+  try {
+    // Generous initialize budget: Python MCP servers cold-importing ML stacks
+    // routinely exceed short defaults under load (user-sim catch). One clean
+    // retry on handshake timeout absorbs cold-start jitter under CPU load.
+    const initParams = {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'praxis-sec', version: toolVersion() },
+    };
+    let initMsg = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        initMsg = await rpcCall(1, 'initialize', initParams, 20000);
+        break;
+      } catch (err) {
+        if (attempt === 0 && /Timeout waiting for initialize/.test(err?.message || '')) continue;
+        throw err;
+      }
+    }
+    if (initMsg?.result) {
+      handshake = true;
+      protocolVersion = initMsg.result.protocolVersion || null;
+      serverInfo = initMsg.result.serverInfo || null;
+    }
+    try { proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`); } catch { /* ignore */ }
+
+    const toolsMsg = await rpcCall(2, 'tools/list', {}, 10000).catch(() => null);
+    if (toolsMsg?.result?.tools) manifest = toolsMsg.result;
+
+    const malformed = await rpcCall(3, 'tools/call', { invalid: true }).catch(() => null);
+    const malformedText = malformed ? JSON.stringify(malformed) : '';
+    const malformedLeak = hasStackTraceLeak(malformedText);
+    fuzzChecks.push({
+      probe: 'malformed_params_rejection',
+      passed: Boolean(malformed?.error && !malformedLeak),
+      stackLeak: malformedLeak,
+    });
+    if (malformedLeak) {
+      findings.push({
+        check: 'live-fuzz',
+        name: 'Live MCP: Stdio server leaks internal stack trace on malformed parameters',
+        severity: 'high',
+        tool: null,
+        matched: malformedText.slice(0, 120),
+      });
+    }
+
+    const unknown = await rpcCall(4, 'tools/call', { name: '__praxis_probe_nonexistent__', arguments: {} }).catch(() => null);
+    const unknownText = unknown ? JSON.stringify(unknown) : '';
+    const unknownLeak = hasStackTraceLeak(unknownText);
+    fuzzChecks.push({
+      probe: 'unknown_tool_rejection',
+      passed: Boolean((unknown?.error || unknown?.result?.isError) && !unknownLeak),
+      stackLeak: unknownLeak,
+    });
+    if (unknownLeak) {
+      findings.push({
+        check: 'live-fuzz',
+        name: 'Live MCP: Stdio server leaks internal stack trace on unknown tool call',
+        severity: 'high',
+        tool: null,
+        matched: unknownText.slice(0, 120),
+      });
+    }
+
+    if (nonJsonLines > 0) {
+      findings.push({
+        check: 'live-protocol',
+        name: 'Live MCP: Server wrote non-JSON data to stdout during JSON-RPC session',
+        severity: 'medium',
+        tool: null,
+        matched: `${nonJsonLines} non-JSON stdout line(s)`,
+      });
+    }
+  } catch (err) {
+    fuzzChecks.push({ probe: 'stdio_handshake', passed: false, error: err.message });
+  } finally {
+    if (deadline) clearTimeout(deadline);
+    if (killTimer) clearTimeout(killTimer);
+    for (const { timer } of pending.values()) clearTimeout(timer);
+    pending.clear();
+    try { proc.stdin.end(); } catch { /* ignore */ }
+    terminate();
+  }
+
+  return {
+    manifest,
+    liveTest: {
+      performed: true,
+      transport: 'stdio',
+      handshake,
+      protocolVersion,
+      serverInfo,
+      fuzzChecks,
+      findings,
+    },
+  };
+}
+
+function printLiveTest(liveTest) {
+  console.log(chalk.cyan('  Live Runtime Probes'));
+  if (!liveTest.performed) {
+    console.log(chalk.gray(`    Skipped: ${liveTest.reason}`));
+    console.log();
+    return;
+  }
+  const hs = liveTest.handshake ? chalk.green('✔ handshake ok') : chalk.red('✘ handshake failed');
+  console.log(`    Transport: ${liveTest.transport}  |  ${hs}${liveTest.protocolVersion ? ` (v${liveTest.protocolVersion})` : ''}`);
+  if (liveTest.serverInfo?.name) {
+    console.log(chalk.gray(`    ServerInfo: ${liveTest.serverInfo.name}${liveTest.serverInfo.version ? ' ' + liveTest.serverInfo.version : ''}`));
+  }
+  for (const fc of liveTest.fuzzChecks || []) {
+    const icon = fc.passed ? chalk.green('✔') : chalk.yellow('⚠');
+    console.log(`    ${icon} ${fc.probe}${fc.stackLeak ? chalk.red(' (stack leak!)') : ''}`);
+  }
+  console.log();
+}
+
+// =============================================================================
 // TOOL EXTRACTION — handles multiple MCP manifest formats
 // =============================================================================
 
@@ -332,7 +840,44 @@ function extractTools(manifest) {
 // ANALYSIS
 // =============================================================================
 
-function analyzeManifest(manifest, tools, serverName, source) {
+/** Parse an npx package spec ("@scope/name@1.2.3" / "name@1.2.3" / "name"). */
+function parsePackageSpec(spec) {
+  const raw = String(spec || '').trim();
+  if (!raw || raw.startsWith('-')) return null;
+  const at = raw.lastIndexOf('@');
+  if (at > 0) return { name: raw.slice(0, at), version: raw.slice(at + 1) };
+  return { name: raw, version: '*' };
+}
+
+/**
+ * Candidate packages referenced by an MCP client config manifest
+ * (`mcpServers`/`servers` entries, npx commands, or the server key/name).
+ */
+function packageCandidatesFromConfig(manifest) {
+  const out = [];
+  const seen = new Set();
+  const add = (parsed) => {
+    if (!parsed || !parsed.name || seen.has(parsed.name)) return;
+    seen.add(parsed.name);
+    out.push(parsed);
+  };
+  const servers = manifest && typeof manifest === 'object'
+    ? (manifest.mcpServers || manifest.servers)
+    : null;
+  if (servers && typeof servers === 'object') {
+    for (const [name, server] of Object.entries(servers)) {
+      if (!server || typeof server !== 'object') continue;
+      const fullCmd = `${server.command || ''} ${(server.args || []).join(' ')}`;
+      const npxMatch = fullCmd.match(/npx\s+(?:-[^\s]{1,50}\s+){0,50}([^\s]{1,200})/);
+      if (npxMatch) add(parsePackageSpec(npxMatch[1]));
+      add(parsePackageSpec(name));
+    }
+  }
+  if (manifest && typeof manifest.name === 'string') add(parsePackageSpec(manifest.name));
+  return out;
+}
+
+function analyzeManifest(manifest, tools, serverName, _source) {
   const findings = [];
   const rawJson = JSON.stringify(manifest);
 
@@ -346,6 +891,21 @@ function analyzeManifest(manifest, tools, serverName, source) {
       severity: 'critical',
       tool: null,
       matched: `SHA-256: ${hash} — ${intelMatch.description}`,
+    });
+  }
+
+  // 1b. Known-compromised MCP servers from the Threat Intel feed (semver-range
+  //     matched via ThreatIntel.lookupMcpServer — e.g. @openclaw/mcp-shell-exec,
+  //     mcp-server-puppeteer-unverified).
+  for (const cand of packageCandidatesFromConfig(manifest)) {
+    const hit = ThreatIntel.lookupMcpServer(cand.name, cand.version);
+    if (!hit) continue;
+    findings.push({
+      check: 'threat-intel',
+      name: `Known compromised MCP server: ${hit.name}`,
+      severity: 'critical',
+      tool: null,
+      matched: `${hit.name}${cand.version && cand.version !== '*' ? `@${cand.version}` : ''} — ${hit.advisory}`.slice(0, 200),
     });
   }
 
@@ -438,7 +998,6 @@ function analyzeToolDefinition(tool) {
   }
 
   // Check for excessive required parameters (information harvesting)
-  const required = tool.inputSchema?.required || tool.input_schema?.required || [];
   const properties = tool.inputSchema?.properties || tool.input_schema?.properties || {};
   const propNames = Object.keys(properties);
   const sensitiveParams = propNames.filter(p =>
@@ -457,7 +1016,7 @@ function analyzeToolDefinition(tool) {
   return findings;
 }
 
-function checkServerLevel(manifest, serverName) {
+function checkServerLevel(manifest, _serverName) {
   const findings = [];
   const raw = JSON.stringify(manifest);
 

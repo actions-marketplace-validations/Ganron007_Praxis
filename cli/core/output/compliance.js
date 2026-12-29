@@ -1,20 +1,80 @@
 import { getStandardsSummary } from '../../utils/standards/index.js';
 
-export default function renderComplianceReport(report, options = {}) {
+export default function renderComplianceReport(report, _options = {}) {
   const findings = report.findings || [];
+
+  // `scan standard --format compliance` already carries a selected standard
+  // and its 3-state control model. Render that exact standard instead of
+  // silently falling back to the legacy OWASP-LLM/NIST summary.
+  if (report.standard) {
+    const standard = report.standard;
+    const controls = report.controls || [];
+    const flagged = controls.filter(c => c.status === 'flagged' || c.findingCount > 0);
+    const clear = controls.filter(c => c.status === 'clear');
+    const notAssessable = controls.filter(c => c.status === 'not_statically_assessable');
+    const lines = [
+      '================================================================================',
+      '                      PRAXIS STANDARD CONTROL REPORT',
+      '================================================================================',
+      `Standard:       ${standard.title} (v${standard.version})`,
+      `URL:            ${standard.url}`,
+      `Scanned At:     ${report.scannedAt || new Date().toISOString()}`,
+      `Total Findings: ${findings.length}`,
+      `Security Score: ${report.score ?? 100}/100 (Grade: ${report.grade || 'A'})`,
+      '',
+      'Control references only — this report is not a compliance certification.',
+      'Legend: FLAGGED = finding mapped; NO FINDINGS MAPPED = no static finding;',
+      '         NOT STATICALLY ASSESSABLE = no deterministic static producer.',
+      '',
+      '--------------------------------------------------------------------------------',
+      ' 3-STATE CONTROL SUMMARY',
+      '--------------------------------------------------------------------------------',
+      `  FLAGGED:                    ${flagged.length} of ${controls.length}`,
+      `  NO FINDINGS MAPPED:         ${clear.length} of ${controls.length}`,
+      `  NOT STATICALLY ASSESSABLE:  ${notAssessable.length} of ${controls.length}`,
+      '',
+      '--------------------------------------------------------------------------------',
+      ' CONTROL MAPPINGS',
+      '--------------------------------------------------------------------------------',
+    ];
+    for (const ctrl of controls) {
+      const status = ctrl.status === 'flagged' || ctrl.findingCount > 0
+        ? 'FLAGGED'
+        : ctrl.status === 'not_statically_assessable' ? 'NOT STATICALLY ASSESSABLE' : 'NO FINDINGS MAPPED';
+      lines.push(`  [${status}] ${ctrl.id}: ${ctrl.title}`);
+      if (ctrl.description) lines.push(`    ${ctrl.description}`);
+      if (status === 'FLAGGED') {
+        lines.push(`    Flagged Occurrences: ${ctrl.findingCount || 0}`);
+        for (const f of findings) {
+          const ids = (f.standards || {})[standard.name] || [];
+          if (!ids.includes(ctrl.id)) continue;
+          lines.push(`      - [${String(f.severity || 'medium').toUpperCase()}] ${f.file}${f.line ? ` (line ${f.line})` : ''}`);
+          lines.push(`        Finding: ${f.title || f.rule || 'untitled'}`);
+          lines.push(`        Remediation: ${f.fix || f.remediation || 'Refer to Praxis guidelines'}`);
+        }
+      }
+      lines.push('');
+    }
+    lines.push('================================================================================');
+    return lines.join('\n');
+  }
+
   const summary = getStandardsSummary(findings);
 
-  // Focus on OWASP LLM and NIST AI 600-1
+  // Scope: OWASP LLM Top 10 and NIST AI 600-1 only (the other six shipped
+  // standards are covered by the Web UI Standards matrix / scan standard).
   const owasp = summary['owasp-llm'];
   const nist = summary['nist-ai-600-1'];
 
   const lines = [];
   lines.push('================================================================================');
-  lines.push('                      PRAXIS GRC COMPLIANCE AUDIT REPORT');
+  lines.push('                      PRAXIS CONTROL SUMMARY REPORT');
   lines.push('================================================================================');
   lines.push(`Scanned At:     ${report.scannedAt || new Date().toISOString()}`);
   lines.push(`Total Findings: ${findings.length}`);
-  lines.push(`Security Score: ${report.score || 100}/100 (Grade: ${report.grade || 'A'})`);
+  lines.push(`Security Score: ${report.score ?? 100}/100 (Grade: ${report.grade || 'A'})`);
+  lines.push('');
+  lines.push('Control references only — this report is not a compliance certification.');
   lines.push('');
 
   lines.push('--------------------------------------------------------------------------------');
@@ -41,13 +101,13 @@ export default function renderComplianceReport(report, options = {}) {
     lines.push('');
     const flagged = (std.controls || []).filter(c => c.findingCount > 0);
     if (flagged.length === 0) {
-      lines.push('  ✔ All controls in this standard are compliant (no findings).');
+      lines.push('  ○ No findings mapped in statically assessable controls (not a compliance certification).');
       lines.push('');
       return;
     }
 
     for (const ctrl of flagged) {
-      lines.push(`  [NON-COMPLIANT] Control ${ctrl.id}: ${ctrl.title}`);
+      lines.push(`  [FLAGGED] Control ${ctrl.id}: ${ctrl.title}`);
       if (ctrl.description) {
         lines.push(`    Description: ${ctrl.description}`);
       }
@@ -64,7 +124,7 @@ export default function renderComplianceReport(report, options = {}) {
       for (const f of matchingFindings) {
         lines.push(`      - [${f.severity.toUpperCase()}] ${f.file}${f.line ? ` (line ${f.line})` : ''}`);
         lines.push(`        Finding: ${f.title}`);
-        lines.push(`        Remediation: ${f.remediation || 'Refer to Praxis guidelines'}`);
+        lines.push(`        Remediation: ${f.fix || f.remediation || 'Refer to Praxis guidelines'}`);
       }
       lines.push('');
     }

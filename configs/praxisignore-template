@@ -8,7 +8,7 @@
 #
 # USAGE:
 #   Copy this file to your project root as .praxisignore
-#   Then run: npx praxis scan .
+#   Then run: npx praxis-sec scan .
 
 # ── Examples ──────────────────────────────────────────────────────────────────
 

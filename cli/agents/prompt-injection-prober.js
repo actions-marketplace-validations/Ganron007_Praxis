@@ -14,11 +14,14 @@
  * Maps to: OWASP LLM01/05/06/07/08, MITRE ATLAS T0043/T0051/T0053/T0054/T0057/T0070.
  */
 
-import fs from 'fs';
 import path from 'path';
-import os from 'os';
 import { fileURLToPath } from 'url';
 import { BaseAgent, createFinding, ruleTableLineMask } from './base-agent.js';
+import {
+  readJsonSafe as readJson,
+  compileSafeProbeRegex as compileProbeRegex,
+  loadThreatPackState,
+} from '../utils/threatpack-loader.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,17 +30,6 @@ const CORPUS_PATH = path.resolve(__dirname, '..', 'data', 'probes', 'prompt-inje
 const SCAN_EXTS = new Set(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.py', '.rb', '.go', '.java', '.rs', '.php']);
 
 let _cachedCorpus = null;
-
-/** Reads a JSON file, returning null rather than throwing. */
-function readJson(file) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf-8'));
-  } catch {
-    return null;
-  }
-}
-
-const THREATPACK_SEED = path.join(path.dirname(CORPUS_PATH), '..', 'threatpacks', 'latest.json');
 
 function loadCorpus() {
   if (_cachedCorpus) return _cachedCorpus;
@@ -63,50 +55,19 @@ function loadCorpus() {
       };
     };
 
-    // 1. Bundled prompt-injection corpus.
-    const probes = (data.probes || []).map(decorate);
-
-    // 2. Bundled threat-pack seed — the detection floor for this release.
-    //
-    // The seed used to be consulted only via `praxis intel update`. Loading it here
-    // means the shipped attack-vector families work on a first run with no network,
-    // and it makes the release's own signatures authoritative.
-    const seed = readJson(THREATPACK_SEED);
-    const seedVersion = seed?.version || null;
-    for (const p of seed?.probes || []) probes.push(decorate(p));
-
-    // 3. Overlay the fetched intel feed, which may bring newer signatures.
-    //
-    //    Version-gated per probe: a feed older than the bundled seed must not replace
-    //    a probe the release already ships. A stale `threat-intel.json` holding
-    //    threatpack 1.0.0 was reinstating the pre-fix TP-003 pattern
-    //    (`when\s+combined\s+with`, no referent, no instruction noun) and reporting
-    //    ordinary English as prompt injection. A feed newer than, or equal to, the
-    //    seed still wins, so updates keep working.
-    let feedApplied = 0;
-    let feedRejected = 0;
-    const feed = readJson(path.join(os.homedir(), '.praxis', 'threat-intel.json'));
-    const pack = feed?.threatPack;
-    const feedVersion = pack?.version || null;
-    const feedIsOlder = seedVersion && feedVersion
-      && compareVersions(feedVersion, seedVersion) < 0;
-
-    for (const p of pack?.probes || []) {
-      if (feedIsOlder) { feedRejected++; continue; }
-      const decorated = decorate(p);
-      const existing = probes.findIndex(x => x.id === p.id);
-      if (existing >= 0) probes[existing] = decorated;
-      else probes.push(decorated);
-      feedApplied++;
-    }
+    const tp = loadThreatPackState();
+    const probes = [
+      ...(data.probes || []).map(decorate),
+      ...tp.probes.map(decorate),
+    ];
 
     _cachedCorpus = {
       version: data.version,
       probes,
-      seedThreatPackVersion: seedVersion,
-      feedThreatPackVersion: feedVersion,
-      feedApplied,
-      feedRejected,
+      seedThreatPackVersion: tp.seedVersion,
+      feedThreatPackVersion: tp.feedVersion,
+      feedApplied: tp.feedApplied,
+      feedRejected: tp.feedRejected,
     };
     return _cachedCorpus;
   } catch {
@@ -114,39 +75,6 @@ function loadCorpus() {
     return _cachedCorpus;
   }
 }
-
-/**
- * Compares dotted version strings numerically. Returns <0, 0 or >0.
- * Missing/invalid segments compare as 0, so `1.0` and `1.0.0` are equal.
- */
-function compareVersions(a, b) {
-  const pa = String(a).split('.').map(n => parseInt(n, 10) || 0);
-  const pb = String(b).split('.').map(n => parseInt(n, 10) || 0);
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    const d = (pa[i] || 0) - (pb[i] || 0);
-    if (d !== 0) return d;
-  }
-  return 0;
-}
-
-function compileProbeRegex(pattern) {
-  let flags = 'g';
-  let body = pattern;
-  const m = body.match(/^\(\?([imsux]+)\)/);
-  if (m) {
-    for (const f of m[1]) if ('imsu'.includes(f) && !flags.includes(f)) flags += f;
-    body = body.slice(m[0].length);
-  }
-  // Scanner hardening: reject nested-quantifier constructs that risk
-  // catastrophic backtracking on adversarial input.
-  if (NESTED_QUANTIFIER.test(body)) {
-    throw new Error('ReDoS-unsafe probe regex (nested quantifiers)');
-  }
-  return new RegExp(body, flags);
-}
-
-const NESTED_QUANTIFIER = /\((?:[^()\\]|\\.)*[+*]\)[+*{]/;
 
 export class PromptInjectionProber extends BaseAgent {
   constructor() {
@@ -188,6 +116,10 @@ export class PromptInjectionProber extends BaseAgent {
         let match;
         while ((match = probe.regex.exec(content)) !== null) {
           const idx = match.index;
+          const zeroLength = match[0].length === 0;
+          // Advance before any suppression continue: a zero-length probe on a
+          // suppressed/rule-table line must never spin synchronously forever.
+          if (zeroLength) probe.regex.lastIndex = idx + 1;
           const before = content.slice(0, idx);
           const lineNum = before.split('\n').length;
           const lastNl = before.lastIndexOf('\n');
@@ -215,7 +147,7 @@ export class PromptInjectionProber extends BaseAgent {
           findings.push(finding);
 
           if (!probe.regex.global) break;
-          if (match.index === probe.regex.lastIndex) probe.regex.lastIndex++;
+          if (!zeroLength && match.index === probe.regex.lastIndex) probe.regex.lastIndex++;
         }
       }
     }

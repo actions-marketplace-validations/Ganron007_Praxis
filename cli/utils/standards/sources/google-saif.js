@@ -20,20 +20,24 @@ export const controls = [
   { id: 'SAIF-6', title: 'Contextualize AI risks in surrounding business processes', description: 'Tie AI risk to actual use case, data, and business impact.' },
 ];
 
+import { isAiContextFinding } from '../ai-context.js';
+
 export function mapFinding(finding) {
   const ids = new Set();
   const cwe = finding.cwe || '';
-  const owasp = finding.owasp || '';
+  const owasp = String(finding.owasp || '').replace(/^(ASI)-(\d+)/i, '$1$2').toUpperCase();
   const cat = finding.category || '';
   const rule = (finding.rule || '').toLowerCase();
   const title = (finding.title || '').toLowerCase();
+  const text = `${rule} ${title}`;
+  const aiCtx = isAiContextFinding(finding);
 
-  if (cat === 'auth' || cat === 'config' || cat === 'secrets' || /^CWE-(287|306|269|250|798|312)$/.test(cwe)) ids.add('SAIF-1');
-  if (/log.?inject|missing.?logg|silent|hide.?output/.test(rule + title) || owasp === 'ASI06') ids.add('SAIF-2');
-  if (cat === 'supply-chain' || cat === 'deps' || cat === 'git-history' || owasp === 'ASI04') ids.add('SAIF-3');
-  if (/mcp|tool.?poison|rag\b|retrieval|vector.?store|agent.?config|\.cursorrules|CLAUDE\.md/.test(rule + title) || cat === 'agentic') ids.add('SAIF-4');
-  if (owasp === 'ASI05' || owasp === 'ASI10' || /poison|tamper|memory/.test(rule + title)) ids.add('SAIF-5');
-  if (owasp === 'ASI08' || cat === 'llm') ids.add('SAIF-6');
+  if (aiCtx && (cat === 'secrets' || cat === 'auth' || cat === 'config' || /^CWE-(287|306|269|250|798|312)$/.test(cwe))) ids.add('SAIF-1');
+  if (/log.?inject|missing.?logg|silent|hide.?output/.test(text) || owasp === 'ASI09') ids.add('SAIF-2');
+  if ((cat === 'supply-chain' && aiCtx) || (cat === 'deps' && aiCtx) || owasp === 'ASI04') ids.add('SAIF-3');
+  if (/mcp|tool.?poison|rag\b|retrieval|vector.?store|agent.?config|\.cursorrules|claude\.md/.test(text) || cat === 'agentic' || cat === 'agent-config') ids.add('SAIF-4');
+  if (owasp === 'ASI06' || owasp === 'ASI10' || /poison|tamper|memory/.test(text)) ids.add('SAIF-5');
+  if (owasp === 'ASI05' || owasp === 'ASI08' || cat === 'llm') ids.add('SAIF-6');
 
   return [...ids];
 }

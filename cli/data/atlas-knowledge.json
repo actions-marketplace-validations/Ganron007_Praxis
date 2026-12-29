@@ -4,7 +4,7 @@
     "license": "Apache-2.0",
     "copyright": "Copyright 2026 The MITRE Corporation. Approved for Public Release; Distribution Unlimited.",
     "url": "https://atlas.mitre.org/",
-    "note": "Vendored for finding enrichment (technique names, mitigations, case studies). See LICENSE-ATLAS notice in docs."
+    "note": "Vendored for finding enrichment (technique names, mitigations, case studies). See docs/THIRD_PARTY_NOTICES.md."
   },
   "snapshot": "2026-04",
   "entityCount": 278,

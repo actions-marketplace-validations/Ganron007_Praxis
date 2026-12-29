@@ -507,6 +507,24 @@ describe('sarif consolidation', async () => {
     assert.equal(uriOf(out) , 'src/a.js');
   });
 
+  it('preserves the producing-agent source in result properties (final-QA)', () => {
+    const out = parse(renderFindingsSARIF(
+      [{ rule: 'R1', file: '/proj/src/a.js', line: 3, severity: 'high', source: 'InjectionTester', description: 'd' }],
+      { rootPath: '/proj' },
+    ));
+    assert.equal(out.runs[0].results[0].properties.source, 'InjectionTester');
+  });
+
+  it('raw unnormalized findings keep real ruleIds (scan standard --format sarif path)', async () => {
+    const sarifDefault = (await import('../core/output/sarif.js')).default;
+    const out = parse(sarifDefault(
+      { findings: [{ rule: 'LLM01_RAW', title: 'Raw Title', file: '/proj/src/a.js', line: 2, severity: 'high', description: 'd' }] },
+      { rootPath: '/proj' },
+    ));
+    assert.equal(out.runs[0].results[0].ruleId, 'LLM01_RAW');
+    assert.equal(out.runs[0].tool.driver.rules[0].name, 'Raw Title');
+  });
+
   it('renders the nested orchestrator shape used by scan.js', () => {
     const out = parse(renderFindingsSARIF(
       [{ file: '/proj/src/b.js', findings: [{ patternName: 'Nested', severity: 'low', description: 'n', line: 9 }] }],
@@ -721,8 +739,8 @@ describe('architecture diagram', async () => {
 
   it('states the real rule and feed counts', async () => {
     const patterns = await import('../utils/patterns.js');
-    const shared = patterns.SECRET_PATTERNS.length + patterns.SECURITY_PATTERNS.length;
-    assert.ok(visible.some(t => t.includes(`${shared} secret & code patterns`)),
+    const shared = patterns.SECRET_PATTERNS.length + (patterns.SECURITY_PATTERNS?.length || 0);
+    assert.ok(visible.some(t => t.includes(`${shared} secret patterns`)),
       `diagram must state the real shared-pattern count (${shared})`);
 
     // svgPath is <repo>/assets/..., so one `..` reaches the repo root.
@@ -738,6 +756,18 @@ describe('architecture diagram', async () => {
     const { rules } = await collectPortableRules();
     assert.ok(visible.some(t => t.includes(`${rules.length} pattern rules`)),
       `diagram must state the real exportable rule count (${rules.length})`);
+  });
+
+  it('states the real verification-ladder tier count', () => {
+    const agentFixPath = path.join(path.dirname(svgPath), '..', 'cli', 'commands', 'agent-fix.js');
+    const agentFix = fs.readFileSync(agentFixPath, 'utf8');
+    const ladder = agentFix.match(/Tier \d\s+(build\/lint|test suite|re-scan)/g) || [];
+    assert.ok(ladder.length >= 3, `expected the VERIFY ladder tiers in agent-fix.js, found ${ladder.length}`);
+    const tiers = ladder.length;
+    assert.ok(visible.some(t => t.includes(`${tiers}-TIER EXECUTABLE VERIFICATION LADDER`)),
+      `diagram must state the real ${tiers}-tier verification ladder`);
+    assert.ok(!visible.some(t => t.includes(`Tier ${tiers + 1} (`)),
+      `diagram invents a Tier ${tiers + 1} oracle that does not exist in agent-fix.js`);
   });
 
   it('mentions the surfaces that were previously missing', () => {
@@ -763,7 +793,7 @@ describe('architecture diagram', async () => {
     // Absolute width estimation is unreliable; compare against known-good lines.
     const bullets = visible.filter(t => t.startsWith('•'));
     const longestKnown = bullets
-      .filter(t => !/praxis web|rules export|security-severity|fingerprint|125 secret/.test(t))
+      .filter(t => !/praxis web|rules export|security-severity|fingerprint|secret patterns/.test(t))
       .reduce((a, b) => Math.max(a, b.length), 0);
     for (const b of bullets) {
       assert.ok(b.length <= longestKnown,
@@ -990,6 +1020,67 @@ describe('cli/agents/policy-engine', async () => {
     assert.equal(violations.length, 1);
     assert.equal(violations[0].type, 'cve_sla_breach');
     assert.ok(violations[0].message.includes('old-package'));
+  });
+});
+
+describe('programmatic entrypoint (cli/index.js)', async () => {
+  it('imports cleanly and exports patterns, all 28 agents, VerifierAgent and DeepAnalyzer', async () => {
+    const m = await import('../index.js');
+    assert.ok(Array.isArray(m.SECRET_PATTERNS) && m.SECRET_PATTERNS.length > 0);
+    assert.equal(typeof m.getLightweightCodePatterns, 'function');
+    assert.equal(m.SECURITY_PATTERNS, undefined, 'dead SECURITY_PATTERNS re-export must be gone');
+    const agents = ['InjectionTester', 'AuthBypassAgent', 'SSRFProber', 'SupplyChainAudit', 'ConfigAuditor', 'LLMIntegrationScanner', 'MobileScanner', 'GitHistoryScanner', 'CICDScanner', 'APIFuzzer', 'SupabaseRLSAgent', 'MCPSecurityAgent', 'AgenticSecurityAgent', 'RAGSecurityAgent', 'PIIComplianceAgent', 'VibeCodingAgent', 'ExceptionHandlerAgent', 'AgentConfigScanner', 'MemoryPoisoningAgent', 'ManagedAgentScanner', 'HermesSecurityAgent', 'AgentAttestationAgent', 'AgenticSupplyChainAgent', 'ModelFileScanner', 'PromptInjectionProber', 'AgentTelemetryAgent', 'EndpointAgentAbuseAgent', 'AiInfraInventoryAgent'];
+    assert.equal(agents.length, 28);
+    for (const name of agents) assert.equal(typeof m[name], 'function', `${name} must be exported`);
+    assert.equal(typeof m.VerifierAgent, 'function');
+    assert.equal(typeof m.DeepAnalyzer, 'function');
+  });
+});
+
+describe('BenchProctor scorer parsing', async () => {
+  const { parseBenchProctorText, parseBenchProctorJson } = await import('../../scripts/benchmark-suite.mjs');
+
+  it('parses Scorer 3.0.0 schema-3 JSON without null metrics', () => {
+    const parsed = parseBenchProctorJson({
+      report_schema: 3,
+      category_averaged: { tpr: 0.31, fpr: 0.14, score: 0.17, categories: 15 },
+      flat: { tpr: 0.31, fpr: 0.14, score: 0.17, tp: 79, fp: 35, fn: 176, tn: 220 },
+      naming_precision: { value: 1, detections: 79 },
+      counts: { vulnerable: 255, safe: 255 },
+    });
+    assert.deepEqual(parsed, {
+      youdenJ: 17,
+      tpr: 31,
+      fpr: 14,
+      flatYoudenJ: 17,
+      flatTpr: 31,
+      flatFpr: 14,
+      namingPrecision: 1,
+      categoryCount: 15,
+      totalCases: 510,
+      vulnerableCases: 255,
+      safeCases: 255,
+      tp: 79,
+      fp: 35,
+      fn: 176,
+      tn: 220,
+    });
+    assert.ok(Object.values(parsed).every(value => value !== null));
+  });
+
+  it('parses legacy scorer text and weights naming precision by true positives', () => {
+    const parsed = parseBenchProctorText([
+      'MACRO AVERAGE 25.0% 10.0% +15.0%',
+      'TOTAL 100 40 10 50 25.0% 10.0% +15.0%',
+      'NAMING PRECISION',
+      'sqli 20 18 0.900',
+      'xss 10 9 1.000',
+    ].join('\n'));
+    assert.equal(parsed.youdenJ, 15);
+    assert.equal(parsed.tpr, 25);
+    assert.equal(parsed.fpr, 10);
+    assert.equal(parsed.flatYoudenJ, 15);
+    assert.equal(parsed.namingPrecision, 0.933);
   });
 });
 

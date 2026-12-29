@@ -22,6 +22,15 @@ import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 
 import { _internals } from '../agents/prompt-injection-prober.js';
+import { signThreatPack } from '../utils/threatpack-signing.js';
+import crypto from 'node:crypto';
+
+// FEAT-03: remote overlays must be Ed25519-signed by a trusted key. Test
+// feeds are signed with a throwaway keypair provisioned via the env trust
+// anchor; unsigned-feed rejection is covered in threatpack-signing.test.js.
+const { publicKey: TEST_PUB, privateKey: TEST_PRIV } = crypto.generateKeyPairSync('ed25519');
+const TEST_PUB_B64 = TEST_PUB.export({ type: 'spki', format: 'der' }).toString('base64');
+const TEST_PRIV_PEM = TEST_PRIV.export({ type: 'pkcs8', format: 'pem' });
 
 const PACK_PATH = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -133,8 +142,15 @@ describe('threat-pack feed overlay versioning', async () => {
         fs.writeFileSync(path.join(home, '.praxis', 'threat-intel.json'), JSON.stringify(feed));
       }
       mutableOs.homedir = () => home;
-      const mod = await import(`../agents/prompt-injection-prober.js?t=${Math.random()}`);
-      return mod._internals.loadCorpus();
+      const prevKeyEnv = process.env.PRAXIS_THREATPACK_TRUSTED_KEYS;
+      process.env.PRAXIS_THREATPACK_TRUSTED_KEYS = JSON.stringify([{ id: 'test-key', publicKey: TEST_PUB_B64 }]);
+      try {
+        const mod = await import(`../agents/prompt-injection-prober.js?t=${Math.random()}`);
+        return mod._internals.loadCorpus();
+      } finally {
+        if (prevKeyEnv === undefined) delete process.env.PRAXIS_THREATPACK_TRUSTED_KEYS;
+        else process.env.PRAXIS_THREATPACK_TRUSTED_KEYS = prevKeyEnv;
+      }
     } finally {
       mutableOs.homedir = realHome;
       fs.rmSync(home, { recursive: true, force: true });
@@ -143,13 +159,13 @@ describe('threat-pack feed overlay versioning', async () => {
 
   const packFeed = (version, id) => ({
     updated: '2026-10-01T00:00:00Z',
-    threatPack: {
+    threatPack: signThreatPack({
       ...(version ? { version } : {}),
       probes: [{
         id, title: 'Feed probe', severity: 'high',
         regex: NEW_SIGNATURE, category: 'indirect-injection',
       }],
-    },
+    }, TEST_PRIV_PEM, 'test-key'),
   });
 
   it('bundled seed families are loaded even with no feed present', async () => {

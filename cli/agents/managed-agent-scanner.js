@@ -104,7 +104,7 @@ export const PATTERNS = [
   {
     rule: 'MANAGED_AGENT_NO_SYSTEM_PROMPT',
     title: 'Managed Agent: No System Prompt Defined',
-    regex: /(?:agents\.create|\/v1\/agents)\s*\([^)]*\)/g,
+    regex: /(?:agents\.create|\/v1\/agents)\s*\((?![^)]*(?:system|instructions))[^)]*\)/g,
     severity: 'low',
     cwe: 'CWE-1188',
     owasp: 'ASI07',
@@ -271,12 +271,12 @@ export class ManagedAgentScanner extends BaseAgent {
   /**
    * Only run if the codebase references Managed Agents API/SDK.
    */
-  shouldRun(recon) {
+  shouldRun(_recon) {
     return true; // Lightweight patterns — always run, regex will short-circuit on non-matching files
   }
 
   async analyze(context) {
-    const { rootPath, files } = context;
+    const { files } = context;
 
     // Filter to files likely containing Managed Agent configs
     const targetFiles = files.filter(f => {

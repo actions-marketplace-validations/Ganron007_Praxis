@@ -9,12 +9,12 @@
  *   npx praxis-sec doctor
  */
 
-import { execFileSync } from 'child_process';
+import { execFileSafe } from '../core/safe-exec.js';
 import fs from 'fs';
 import path from 'path';
 import chalk from 'chalk';
 import { buildOrchestratorAsync } from '../agents/index.js';
-import { autoDetectProvider } from '../providers/llm-provider.js';
+import { autoDetectProvider, describeLlmConfig } from '../providers/llm-provider.js';
 import { toolVersion, isNewerVersion } from '../core/version.js';
 
 const PACKAGE_VERSION = toolVersion();
@@ -30,16 +30,17 @@ export async function doctorCommand() {
   // 1. Node.js version
   const nodeVersion = process.version;
   const nodeMajor = parseInt(nodeVersion.slice(1), 10);
-  if (nodeMajor >= 18) {
-    pass(`Node.js ${nodeVersion} (requires ≥18)`);
+  const nodeMinor = parseInt(nodeVersion.slice(1).split('.')[1], 10);
+  if (nodeMajor > 24 || (nodeMajor === 24 && nodeMinor >= 15)) {
+    pass(`Node.js ${nodeVersion} (requires ≥24.15)`);
   } else {
-    fail(`Node.js ${nodeVersion} — requires ≥18`);
+    fail(`Node.js ${nodeVersion} — requires ≥24.15`);
     allGood = false;
   }
 
   // 2. Git
   try {
-    const gitVersion = execFileSync('git', ['--version'], { encoding: 'utf-8' }).trim();
+    const gitVersion = execFileSafe('git', ['--version'], { encoding: 'utf-8' }).trim();
     pass(gitVersion.replace('git version ', 'git v'));
   } catch {
     fail('git not found (needed for guard, git-history-scanner)');
@@ -51,7 +52,9 @@ export async function doctorCommand() {
   let foundPm = false;
   for (const pm of managers) {
     try {
-      const ver = execFileSync(pm, ['--version'], { encoding: 'utf-8', shell: true }).trim();
+      // Fixed package-manager names only; safe-exec resolves the trusted
+      // executable and npm runs through node + npm-cli.js (no shell shim).
+      const ver = execFileSafe(pm, ['--version'], { encoding: 'utf-8' }).trim();
       pass(`${pm} v${ver}`);
       foundPm = true;
       break;
@@ -62,18 +65,14 @@ export async function doctorCommand() {
     allGood = false;
   }
 
-  // 4. API keys
-  const apiKeys = [
-    { name: 'Anthropic API key', env: 'ANTHROPIC_API_KEY', required: false }, // praxis-ignore — env var names in diagnostic check, no key values
-    { name: 'OpenAI API key', env: 'OPENAI_API_KEY', required: false }, // praxis-ignore — env var name in diagnostic check, no key value
-    { name: 'Google AI API key', env: 'GOOGLE_API_KEY', required: false },
-  ];
-  for (const key of apiKeys) {
-    if (process.env[key.env]) {
-      pass(`${key.name} configured`);
-    } else {
-      info(`${key.name} not set (optional — for AI classification)`);
-    }
+  // 4. LLM configuration (CFG-01: transparent, non-secret)
+  const llmConfig = describeLlmConfig(process.cwd());
+  if (llmConfig.configured) {
+    pass(`LLM provider: ${llmConfig.provider}${llmConfig.model ? ` (${llmConfig.model})` : ''}`);
+    info(`LLM endpoint: ${llmConfig.endpointHost || 'default'}`);
+    info(`LLM config source: ${llmConfig.source}`);
+  } else {
+    info('No LLM provider configured — Set OPENAI_API_KEY in your shell or ~/.praxis/.env — never commit keys');
   }
 
   // 5. .praxisignore
@@ -88,7 +87,7 @@ export async function doctorCommand() {
       pass('.praxisignore found');
     }
   } else {
-    info('.praxisignore not found (run: praxis init)');
+    info('.praxisignore not found (run: praxis project init)');
   }
 
   // 6. Cache directory
@@ -158,8 +157,8 @@ export async function doctorCommand() {
   // 10. Version check
   pass(`praxis v${PACKAGE_VERSION}`);
   try {
-    const latest = execFileSync('npm', ['view', 'praxis', 'version'], {
-      encoding: 'utf-8', timeout: 5000, shell: true,
+    const latest = execFileSafe('npm', ['view', 'praxis-sec', 'version'], {
+      encoding: 'utf-8', timeout: 5000,
     }).trim();
     if (latest && latest !== PACKAGE_VERSION && isNewerVersion(latest, PACKAGE_VERSION)) {
       const msg = ['v', latest, ' available (current: v', PACKAGE_VERSION, ')'].join('');

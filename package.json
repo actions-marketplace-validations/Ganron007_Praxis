@@ -1,14 +1,14 @@
 {
   "name": "praxis-sec",
-  "version": "1.2.4",
-  "description": "Praxis security CLI: 28 built-in scanners for AI apps, agents, MCP and code; local static analysis, optional LLM-assisted fixes, verification, threat intelligence and CI gates.",
+  "version": "3.0.0",
+  "description": "Praxis AI security CLI: 28 built-in scanners for AI/LLM/ML apps, RAG pipelines, MCP servers, agents, model files and supporting SAST; local static analysis, optional LLM review, fixes, verification and CI gates.",
   "main": "cli/index.js",
   "bin": {
     "praxis": "cli/bin/praxis.js"
   },
   "type": "module",
   "scripts": {
-    "test": "node --test cli/__tests__/intel.test.js cli/__tests__/agents.test.js cli/__tests__/core.test.js cli/__tests__/standards.test.js cli/__tests__/model-file-scanner.test.js cli/__tests__/prompt-injection-prober.test.js cli/__tests__/ast-engine.test.js cli/__tests__/benchmark.test.js cli/__tests__/redteam.test.js cli/__tests__/html-reporter.test.js cli/__tests__/scan-fingerprint.test.js cli/__tests__/fix-ledger.test.js cli/__tests__/threatpack-probes.test.js cli/__tests__/score-history.test.js cli/__tests__/web-ui.test.js cli/__tests__/rule-portability.test.js cli/__tests__/git-remote.test.js cli/__tests__/release-reliability.test.js",
+    "test": "node --test cli/__tests__/intel.test.js cli/__tests__/agents.test.js cli/__tests__/core.test.js cli/__tests__/standards.test.js cli/__tests__/model-file-scanner.test.js cli/__tests__/prompt-injection-prober.test.js cli/__tests__/ast-engine.test.js cli/__tests__/benchmark.test.js cli/__tests__/redteam.test.js cli/__tests__/html-reporter.test.js cli/__tests__/scan-fingerprint.test.js cli/__tests__/fix-ledger.test.js cli/__tests__/threatpack-probes.test.js cli/__tests__/score-history.test.js cli/__tests__/web-ui.test.js cli/__tests__/rule-portability.test.js cli/__tests__/git-remote.test.js cli/__tests__/release-reliability.test.js cli/__tests__/bugfixes.test.js cli/__tests__/contracts.test.js cli/__tests__/commands.test.js cli/__tests__/threatpack-signing.test.js cli/__tests__/web-fix.test.js cli/__tests__/github-action.test.js cli/__tests__/git-history-scanner.test.js cli/__tests__/flagship-agents.test.js cli/__tests__/ai-ground-truth.test.js cli/__tests__/security-env-exec.test.js cli/__tests__/security-threatpack.test.js cli/__tests__/security-fix-ledger.test.js cli/__tests__/security-provider-git.test.js cli/__tests__/security-web-mcp.test.js",
     "test:determinism": "node scripts/check-determinism.mjs .",
     "lint": "eslint cli/",
     "release:check": "node scripts/release-check.mjs",
@@ -28,7 +28,7 @@
     "scanner",
     "sast",
     "devsecops",
-    "red-team",
+    "ai-risk-assessment",
     "vulnerability-scanner",
     "sbom",
     "abom",
@@ -45,7 +45,7 @@
   "author": "Praxis contributors",
   "license": "MIT",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=24.15.0"
   },
   "files": [
     "cli/",
@@ -62,14 +62,19 @@
     "LICENSE"
   ],
   "dependencies": {
-    "chalk": "^5.3.0",
-    "commander": "^12.1.0",
-    "ora": "^8.0.1",
+    "@sveltejs/acorn-typescript": "^1.0.13",
+    "acorn": "^8.19.2",
+    "chalk": "^6.0.1",
+    "commander": "^15.1.0",
+    "ora": "^10.0.0",
     "tinyglobby": "^0.2.17",
-    "write-file-atomic": "^5.0.1"
+    "write-file-atomic": "^8.0.0"
   },
   "devDependencies": {
-    "eslint": "^9.18.0"
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0",
+    "js-yaml": "^4.3.3"
   },
   "repository": {
     "type": "git",

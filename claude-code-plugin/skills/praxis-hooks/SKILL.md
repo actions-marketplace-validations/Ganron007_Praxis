@@ -12,7 +12,7 @@ You are installing praxis as real-time security hooks into Claude Code. Once ins
 - **Block** `Bash` calls matching dangerous patterns (curl piped to shell, credential exfiltration)
 - **Scan** every file after it is written and inject advisory findings directly into this conversation
 
-Use a preinstalled Praxis CLI 1.2.4 or newer; check `praxis --version`.
+Use a preinstalled Praxis CLI 3.0.0 or newer; check `praxis --version`.
 Resolve the requested directory and pass arguments literally. `$ARGUMENTS`
 below is a placeholder for user-selected arguments, not shell code to evaluate.
 Keep stdout, stderr, and exit status separate. Never display credential values.
@@ -57,7 +57,7 @@ praxis hooks status
 - If any are missing, offer to run `install`
 
 **On error:**
-- If the command fails, check whether Node.js 18+ is available: `node --version`
+- If the command fails, check whether Node.js 24.15+ is available: `node --version`
 - If hook scripts are missing, suggest reinstalling: `npm install -g praxis-sec`
 
 ## Notes

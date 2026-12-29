@@ -19,7 +19,8 @@
  */
 
 import { createInterface } from 'readline';
-import { execFileSync, spawnSync } from 'child_process';
+import { execFileSafe, spawnSyncSafe } from '../core/safe-exec.js';
+import os from 'os';
 import path from 'path';
 import chalk from 'chalk';
 import ora from 'ora';
@@ -28,7 +29,6 @@ import { toolVersion } from '../core/version.js';
 import { auditCommand } from './audit.js';
 import { agentFixCommand } from './agent-fix.js';
 import { undoCommand } from './undo.js';
-import * as output from '../utils/output.js';
 
 const SEV_RANK = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
 
@@ -37,12 +37,12 @@ const SEV_RANK = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
 const PKG_VERSION = toolVersion();
 
 const BANNER_LINES = [
-  '  ███████╗██╗  ██╗██╗██████╗     ███████╗ █████╗ ███████╗███████╗',
-  '  ██╔════╝██║  ██║██║██╔══██╗    ██╔════╝██╔══██╗██╔════╝██╔════╝',
-  '  ███████╗███████║██║██████╔╝    ███████╗███████║█████╗  █████╗  ',
-  '  ╚════██║██╔══██║██║██╔═══╝     ╚════██║██╔══██║██╔══╝  ██╔══╝  ',
-  '  ███████║██║  ██║██║██║         ███████║██║  ██║██║     ███████╗',
-  '  ╚══════╝╚═╝  ╚═╝╚═╝╚═╝         ╚══════╝╚═╝  ╚═╝╚═╝     ╚══════╝',
+  '  ██████╗ ██████╗  █████╗ ██╗  ██╗██╗███████╗',
+  '  ██╔══██╗██╔══██╗██╔══██╗╚██╗██╔╝██║██╔════╝',
+  '  ██████╔╝██████╔╝███████║ ╚███╔╝ ██║███████╗',
+  '  ██╔═══╝ ██╔══██╗██╔══██║ ██╔██╗ ██║╚════██║',
+  '  ██║     ██║  ██║██║  ██║██╔╝ ██╗██║███████║',
+  '  ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝╚══════╝',
 ];
 
 // Characters drawn from the same box-drawing + block set the banner uses,
@@ -67,7 +67,7 @@ async function praxisBannerAnimated() {
   const cols   = process.stdout.columns;
   const narrow = typeof cols === 'number' && cols > 0 && cols < 70;
   if (narrow) {
-    console.log(chalk.cyan.bold('  S H I P   S A F E'));
+    console.log(chalk.cyan.bold('  P R A X I S'));
     return;
   }
 
@@ -143,10 +143,25 @@ export async function shellCommand(targetPath = '.', options = {}) {
     terminal: true,
   });
 
-  const ask = (prompt) => new Promise(resolve => rl.question(prompt, resolve));
+  // Buffer lines from creation: input typed/piped while a command runs must
+  // not be dropped waiting for the next question (final-QA user-sim).
+  const queuedLines = [];
+  const queuedWaiters = [];
+  rl.on('line', (line) => {
+    if (queuedWaiters.length > 0) queuedWaiters.shift()(line);
+    else queuedLines.push(line);
+  });
+  const ask = (prompt) => {
+    process.stdout.write(prompt);
+    if (queuedLines.length > 0) return Promise.resolve(queuedLines.shift());
+    return new Promise(resolve => queuedWaiters.push(resolve));
+  };
 
-  // Graceful Ctrl-D
-  rl.on('close', () => {
+  // Graceful Ctrl-D: drain any in-flight command before exiting so EOF
+  // mid-scan doesn't kill the REPL process mid-work (final-QA).
+  let activeCommand = Promise.resolve(true);
+  rl.on('close', async () => {
+    await activeCommand.catch(() => {});
     console.log();
     process.exit(0);
   });
@@ -156,11 +171,12 @@ export async function shellCommand(targetPath = '.', options = {}) {
     const line = (await ask(chalk.cyan('praxis › '))).trim();
     if (!line) continue;
 
-    if (line.startsWith('/')) {
-      running = await handleSlashCommand(line, state, options);
-    } else {
+    activeCommand = (async () => {
+      if (line.startsWith('/')) return handleSlashCommand(line, state, options);
       await handlePrompt(line, state);
-    }
+      return true;
+    })();
+    running = await activeCommand;
   }
 
   rl.close();
@@ -207,7 +223,7 @@ async function handleSlashCommand(line, state, options) {
     case 'diff': {
       // Show working-tree diff so the user can review changes from /agent
       try {
-        const out = execFileSync('git', ['diff', '--no-color', ...args], { cwd: state.root, stdio: ['ignore', 'pipe', 'pipe'] }).toString();
+        const out = execFileSafe('git', ['diff', '--no-color', ...args], { cwd: state.root, stdio: ['ignore', 'pipe', 'pipe'] }).toString();
         if (!out.trim()) {
           console.log(chalk.gray('  No changes.'));
         } else {
@@ -223,7 +239,7 @@ async function handleSlashCommand(line, state, options) {
     case 'git': {
       // Pass through to git so the user can poke around (status, log, stash, etc.)
       // without leaving the shell. Inherit stdio so paged commands work.
-      const result = spawnSync('git', args, { cwd: state.root, stdio: 'inherit' });
+      const result = spawnSyncSafe('git', args, { cwd: state.root, stdio: 'inherit' });
       if (result.error) console.log(chalk.red(`  ${result.error.message}`));
       return true;
     }
@@ -318,16 +334,20 @@ async function handleSlashCommand(line, state, options) {
       const name = args[0];
       if (!name) {
         console.log(chalk.gray(`  Current: ${state.provider?.name ?? 'none'}`));
-        console.log(chalk.gray('  Usage: /provider <deepseek-flash|openai|kimi|anthropic|deepseek>'));
+        console.log(chalk.gray('  Usage: /provider <name> (e.g. openai, anthropic, kimi, deepseek, ollama)'));
         return true;
       }
-      const next = autoDetectProvider(state.root, { provider: name });
-      if (!next) {
-        console.log(chalk.yellow(`  Could not load provider "${name}" — is the API key set?`));
-      } else {
-        state.provider    = next;
-        state.providerKey = name;   // keep the string so /agent can forward it
-        console.log(chalk.green(`  Provider switched to ${next.name}.`));
+      try {
+        const next = autoDetectProvider(state.root, { provider: name });
+        if (!next) {
+          console.log(chalk.yellow(`  Could not load provider "${name}" — is the API key set?`));
+        } else {
+          state.provider    = next;
+          state.providerKey = name;   // keep the string so /agent can forward it
+          console.log(chalk.green(`  Provider switched to ${next.name}.`));
+        }
+      } catch (err) {
+        console.log(chalk.red(`  Invalid provider "${name}": ${err.message}`));
       }
       return true;
     }
@@ -400,13 +420,6 @@ function buildConversationPrompt(state) {
 
   const turns = recent.map(t => `${t.role === 'user' ? 'USER' : 'ASSISTANT'}: ${t.content}`).join('\n\n');
   return `${context}${turns}\n\nASSISTANT:`;
-}
-
-function formatAssistant(text) {
-  return text
-    .split('\n')
-    .map(line => chalk.white(`  ${line}`))
-    .join('\n');
 }
 
 // =============================================================================
@@ -491,8 +504,10 @@ function sevTag(sev) {
 }
 
 function prettyCwd(p) {
-  const home = process.env.HOME || '';
-  if (home && p.startsWith(home + '/')) return '~' + p.slice(home.length);
+  const home = os.homedir();
+  if (home && (p === home || p.startsWith(home + path.sep) || p.startsWith(home + '/'))) {
+    return '~' + p.slice(home.length);
+  }
   return p;
 }
 

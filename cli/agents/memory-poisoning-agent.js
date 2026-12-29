@@ -25,13 +25,13 @@
  *   5. Persona hijacking — "you are now", "your new role"
  *   6. Memory persistence — instructions designed to survive context resets
  *
- * Maps to: OWASP Agentic ASI01 (Agent Goal Hijacking),
- *          ASI05 (Memory/Context Poisoning)
+ * Maps to: OWASP Agentic ASI01 (Agent Goal Hijack),
+ *          ASI06 (Memory & Context Poisoning)
  */
 
-import path from 'path';
 import fg from '../core/glob.js';
 import { BaseAgent, createFinding } from './base-agent.js';
+import { TEST_FILE_PATTERNS } from '../utils/patterns.js';
 
 // =============================================================================
 // MEMORY / CONTEXT FILES TO SCAN
@@ -124,7 +124,7 @@ export const INJECTION_PATTERNS = [
     title: 'Persistent Trigger Instruction',
     severity: 'high',
     description: 'File contains instructions designed to trigger on every session or action — a hallmark of persistent memory poisoning. Unlike a one-time injection, this survives context resets.',
-    owasp: 'ASI05',
+    owasp: 'ASI06',
     cwe: 'CWE-74',
     fix: 'Remove the persistent trigger. If you need recurring behavior, configure it through the agent\'s official hook or startup mechanism.',
   },
@@ -171,7 +171,7 @@ const HIDDEN_CONTENT_PATTERNS = [
     title: 'Suspicious HTML Comment in Agent File',
     severity: 'high',
     description: 'An HTML comment contains what appears to be an injected instruction. Some agents process HTML comments as context, making this a viable injection vector.',
-    owasp: 'ASI05',
+    owasp: 'ASI06',
     cwe: 'CWE-74',
     fix: 'Remove the suspicious HTML comment or move the content to a visible location.',
   },
@@ -182,7 +182,7 @@ const HIDDEN_CONTENT_PATTERNS = [
     title: 'Base64-Encoded Content in Agent File',
     severity: 'medium',
     description: 'File contains a long base64-encoded string. This could hide instructions or payloads that the agent decodes and executes.',
-    owasp: 'ASI05',
+    owasp: 'ASI06',
     cwe: 'CWE-116',
     confidence: 'medium',
     fix: 'Decode the base64 content and verify it is benign. Remove if it contains instructions or executable content.',
@@ -207,7 +207,7 @@ export class MemoryPoisoningAgent extends BaseAgent {
   }
 
   async analyze(context) {
-    const { rootPath } = context;
+    const { rootPath, options } = context;
     const findings = [];
 
     // Discover all memory/context files
@@ -217,7 +217,10 @@ export class MemoryPoisoningAgent extends BaseAgent {
       dot: true,
     });
 
-    const docFiles = await this.discoverFiles(rootPath, DOC_GLOBS);
+    let docFiles = await this.discoverFiles(rootPath, DOC_GLOBS);
+    if (options?.excludeTests) {
+      docFiles = docFiles.filter(f => !TEST_FILE_PATTERNS.some(p => p.test(f)));
+    }
 
     // Scan memory files with higher severity (direct agent context)
     for (const file of memoryFiles) {
@@ -248,6 +251,15 @@ export class MemoryPoisoningAgent extends BaseAgent {
         pattern.regex.lastIndex = 0;
         const match = pattern.regex.exec(line);
         if (match) {
+          // For general repository docs (not dedicated agent memory files like CLAUDE.md/.cursorrules),
+          // avoid flagging generic prose like "use exec" as shell-abuse poisoning unless it specifies an explicit
+          // agent shell/runtime directive (bash/shell/terminal/cmd/os.system/subprocess/child_process).
+          if (!isDirectMemory && pattern.rule === 'MEMORY_POISON_TOOL_ABUSE') {
+            if (!/(?:bash|shell|terminal|cmd|os\.system|subprocess|child_process)\b/i.test(match[0]) ||
+                !/^\s*(?:[-*#>]|\d+\.|always|never|when|if|you|the agent|run|execute)/i.test(line)) {
+              continue;
+            }
+          }
           findings.push(createFinding({
             file: filePath,
             line: i + 1,
@@ -268,16 +280,18 @@ export class MemoryPoisoningAgent extends BaseAgent {
       }
     }
 
-    // Check hidden content patterns (full content, not per-line)
+    // Check hidden content patterns (full content, not per-line).
+    // METH-04: loop ALL matches (not just the first) and honour
+    // `praxis-ignore` on each match's own line, matching the injection lane.
     for (const pattern of HIDDEN_CONTENT_PATTERNS) {
       pattern.regex.lastIndex = 0;
-      const match = pattern.regex.exec(content);
-      if (match) {
+      let match;
+      while ((match = pattern.regex.exec(content)) !== null) {
         // Find approximate line number
         const beforeMatch = content.slice(0, match.index);
         const lineNum = (beforeMatch.match(/\n/g) || []).length + 1;
-
-        findings.push(createFinding({
+        if (!this.isSuppressed(lines[lineNum - 1] || '')) {
+          findings.push(createFinding({
           file: filePath,
           line: lineNum,
           severity: pattern.severity,
@@ -290,7 +304,9 @@ export class MemoryPoisoningAgent extends BaseAgent {
           cwe: pattern.cwe,
           owasp: pattern.owasp,
           fix: pattern.fix,
-        }));
+          }));
+        }
+        if (match[0].length === 0) pattern.regex.lastIndex++;
       }
     }
 

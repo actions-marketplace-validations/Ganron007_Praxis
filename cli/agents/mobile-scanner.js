@@ -7,16 +7,15 @@
  * Based on OWASP Mobile Top 10 2024.
  */
 
-import fs from 'fs';
 import path from 'path';
-import { BaseAgent, createFinding } from './base-agent.js';
+import { BaseAgent } from './base-agent.js';
 
 export const PATTERNS = [
   // ── M1: Improper Credential Usage ──────────────────────────────────────────
   {
     rule: 'MOBILE_HARDCODED_KEY',
     title: 'Mobile: Hardcoded API Key in Bundle',
-    regex: /(?:apiKey|api_key|API_KEY|secret|SECRET)\s*[:=]\s*["'][a-zA-Z0-9_\-]{20,}["']/g,
+    regex: /(?:apiKey|api_key|API_KEY|secret|SECRET)\s*[:=]\s*["'][a-zA-Z0-9_-]{20,}["']/g,
     severity: 'critical',
     cwe: 'CWE-798',
     owasp: 'M1',
@@ -197,7 +196,7 @@ export class MobileScanner extends BaseAgent {
   }
 
   async analyze(context) {
-    const { rootPath, files, recon } = context;
+    const { files, recon } = context;
 
     // Only run if mobile framework detected
     const isMobile = recon?.frameworks?.some(f =>

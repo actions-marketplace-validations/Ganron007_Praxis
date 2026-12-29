@@ -8,7 +8,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { execFileSync } from 'child_process';
+import { execFileSafe } from '../core/safe-exec.js';
 
 /**
  * Well-known Chrome/Chromium paths by platform.
@@ -66,7 +66,7 @@ export function generatePDF(htmlPath, outputPath) {
       '--print-to-pdf-no-header',
       htmlPath,
     ];
-    execFileSync(chrome, args, { timeout: 30000, stdio: 'pipe' }); // praxis-ignore — execFileSync with fixed chrome binary path; no user input in command
+    execFileSafe(chrome, args, { timeout: 30000, stdio: 'pipe' }); // praxis-ignore — execFileSync with fixed chrome binary path; no user input in command
     return outputPath;
   } catch {
     return null;
@@ -82,8 +82,9 @@ export function generatePrintHTML(htmlPath, outputPath) {
   const printCSS = `
 <style media="print">
   body { background: #fff !important; color: #1e293b !important; }
-  .score-card, .stat, .summary-card, .toc { background: #f8fafc !important; border: 1px solid #e2e8f0 !important; }
-  table, th, td { border: 1px solid #e2e8f0 !important; }
+  .card, .finding-card, .score-card, .stat, .summary-card, .toc { background: #f8fafc !important; border: 1px solid #e2e8f0 !important; color: #1e293b !important; }
+  .report-header, header, nav { background: #fff !important; color: #0f172a !important; }
+  table, th, td { border: 1px solid #e2e8f0 !important; color: #1e293b !important; }
   code { background: #f1f5f9 !important; color: #0f172a !important; }
   pre { background: #f1f5f9 !important; }
   a { color: #0369a1 !important; }

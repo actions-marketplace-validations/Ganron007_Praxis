@@ -110,10 +110,9 @@ const securityHeaders = [
       // DEFAULT: Block everything not explicitly allowed
       "default-src 'self'",
 
-      // SCRIPTS: Only from your domain + inline scripts (needed for Next.js)
-      // NOTE: 'unsafe-inline' is needed for Next.js. For maximum security,
-      // use nonces instead (requires custom server setup)
-      "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+      // SCRIPTS: Only allow your own origin by default.
+      // NOTE: Prefer nonces over 'unsafe-inline', and avoid 'unsafe-eval' in production.
+      "script-src 'self'",
 
       // STYLES: Your domain + inline styles (needed for most CSS-in-JS)
       "style-src 'self' 'unsafe-inline'",
@@ -173,9 +172,11 @@ const securityHeaders = [
  *   // your other config options...
  * };
  *
- * OR for ES modules (next.config.mjs):
+ * OR in ES modules (next.config.mjs) using createRequire (if your package.json sets "type": "module", rename security-headers.config.js to .cjs):
  *
- * import { securityHeadersConfig } from './nextjs-security-headers.js';
+ * import { createRequire } from 'module';
+ * const require = createRequire(import.meta.url);
+ * const { securityHeadersConfig } = require('./security-headers.config.js'); // or .cjs under "type": "module"
  *
  * export default {
  *   ...securityHeadersConfig,
@@ -207,8 +208,10 @@ module.exports = {
   // ... your other config
 };
 
-// OR next.config.mjs (ES Modules)
-import { securityHeadersConfig } from './nextjs-security-headers.js';
+// OR next.config.mjs (ES Modules — load CommonJS config via createRequire; rename to .cjs if "type": "module")
+import { createRequire } from 'module';
+const require = createRequire(import.meta.url);
+const { securityHeadersConfig } = require('./security-headers.config.js');
 
 export default {
   ...securityHeadersConfig,

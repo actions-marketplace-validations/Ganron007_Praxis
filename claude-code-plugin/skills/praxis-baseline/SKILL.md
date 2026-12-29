@@ -6,7 +6,7 @@ argument-hint: "[path] [--diff] [--clear]"
 
 # praxis-baseline
 
-Use a preinstalled Praxis CLI 1.2.4 or newer; check `praxis --version`.
+Use a preinstalled Praxis CLI 3.0.0 or newer; check `praxis --version`.
 Resolve the requested directory and pass arguments literally. `$ARGUMENTS`
 below is a placeholder for user-selected arguments, not shell code to evaluate.
 Keep stdout, stderr, and exit status separate. Never display credential values.

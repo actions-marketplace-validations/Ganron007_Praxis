@@ -61,11 +61,26 @@ export function ensureDir(dir) {
   return dir;
 }
 
+/** Reject Windows ADS, device, and normalization-ambiguous path segments. */
+export function isUnsafeWindowsPath(candidate) {
+  if (typeof candidate !== 'string' || !candidate) return true;
+  const normalized = candidate.replace(/\\/g, '/');
+  for (const segment of normalized.split('/')) {
+    if (!segment) continue;
+    if (segment.includes(':')) return true;
+    if (/[. ]$/.test(segment)) return true;
+    const base = segment.split('.')[0];
+    if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(base)) return true;
+  }
+  return false;
+}
+
 /** Resolve a write target inside a project, including existing symlink parents. */
 export function resolveProjectFile(root, candidate) {
   if (typeof candidate !== 'string' || !candidate || candidate.includes('\0')) {
     throw new Error('file path must be a non-empty string');
   }
+  if (isUnsafeWindowsPath(candidate)) throw new Error(`unsafe file path: ${candidate}`);
   const project = fs.realpathSync(root);
   const inside = target => {
     const relative = path.relative(project, target);

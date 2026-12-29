@@ -25,7 +25,7 @@ import {
   getStandard,
   filterFindingsByStandard,
 } from '../utils/standards/index.js';
-import { render, hasFormat } from '../core/output/index.js';
+import { render, hasFormat, listFormats } from '../core/output/index.js';
 
 const SEV_COLORS = {
   critical: chalk.red.bold,
@@ -43,7 +43,8 @@ export async function scanStandardCommand(name, targetPath = '.', options = {}) 
     console.error(chalk.red('  Missing standard name.'));
     console.error(chalk.gray('  Usage: praxis scan standard <name> [path]'));
     console.error(chalk.gray('         praxis scan standard --list'));
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   const standard = getStandard(name);
@@ -53,16 +54,18 @@ export async function scanStandardCommand(name, targetPath = '.', options = {}) 
     for (const s of listStandards()) {
       console.error(chalk.gray(`    ${s.name.padEnd(16)} ${s.title}`));
     }
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   const absolutePath = path.resolve(targetPath);
   if (!fs.existsSync(absolutePath)) {
     console.error(chalk.red(`  Path does not exist: ${absolutePath}`));
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
-  const machine = !!(options.json || options.sarif);
+  const machine = !!(options.json || options.sarif || options.format);
 
   if (!machine) {
     console.log();
@@ -134,7 +137,12 @@ export async function scanStandardCommand(name, targetPath = '.', options = {}) 
     console.log(render('sarif', report));
     return;
   }
-  if (options.format && hasFormat(options.format)) {
+  if (options.format) {
+    if (!hasFormat(options.format)) {
+      console.error(`error: unknown format '${options.format}'. available: ${listFormats().join(', ')}`);
+      process.exitCode = 1;
+      return;
+    }
     console.log(render(options.format, report));
     return;
   }
@@ -156,7 +164,8 @@ function buildStandardSummary(standard, findings, controlFilter) {
     .map(c => ({
       ...c,
       findingCount: counts[c.id] || 0,
-      status: counts[c.id] ? 'flagged' : 'clear',
+      // METH-01 3-state model (mirrors getStandardsSummary).
+      status: counts[c.id] ? 'flagged' : (c.detectable === false ? 'not_statically_assessable' : 'clear'),
     }));
   const flaggedControls = controls.filter(c => c.findingCount > 0).length;
   return {
@@ -188,7 +197,10 @@ async function printHumanReport(standard, report) {  console.log(chalk.white.bol
   console.log();
 
   for (const ctrl of report.controls) {
-    const statusIcon = ctrl.findingCount > 0 ? chalk.red('●') : chalk.green('○');
+    // METH-01: not-statically-assessable controls get a neutral gray dash,
+    // never the green assessed-clear circle.
+    const statusIcon = ctrl.findingCount > 0 ? chalk.red('●')
+      : (ctrl.detectable === false || ctrl.status === 'not_statically_assessable') ? chalk.gray('–') : chalk.green('○');
     const head = ctrl.findingCount > 0
       ? chalk.white.bold(`${ctrl.id} — ${ctrl.title}`) + chalk.yellow(`  (${ctrl.findingCount})`)
       : chalk.gray(`${ctrl.id} — ${ctrl.title}`);

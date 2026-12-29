@@ -5,6 +5,12 @@ import * as path from 'path';
 
 const execFileAsync = promisify(execFile);
 
+/** Prefer .cmd/.bat/.exe shims over the extensionless POSIX shim in where.exe output. */
+export function pickWindowsCommand(candidates: string[]): string {
+  const cleaned = candidates.map(s => s.trim()).filter(Boolean);
+  return cleaned.find(c => /\.(cmd|bat|exe)$/i.test(c)) || cleaned[0] || '';
+}
+
 /** Keep workspace paths and CLI arguments out of shell command text. */
 export async function runCli(cliPath: string | undefined, args: string[], cwd: string, timeout: number, maxBuffer: number) {
   const options = { cwd, timeout, maxBuffer, encoding: 'utf8' as const };
@@ -14,7 +20,7 @@ export async function runCli(cliPath: string | undefined, args: string[], cwd: s
     if (process.platform === 'win32') {
       if (!/[\\/]/.test(command)) {
         const located = await execFileAsync('where.exe', [command], options);
-        command = located.stdout.trim().split(/\r?\n/)[0];
+        command = pickWindowsCommand(located.stdout.trim().split(/\r?\n/));
       }
       if (/\.(?:cmd|bat)$/i.test(command)) {
         const launcherDir = path.dirname(path.resolve(cwd, command));

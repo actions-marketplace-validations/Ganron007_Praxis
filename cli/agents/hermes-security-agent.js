@@ -21,14 +21,13 @@
  *   - Memory layer files: .hermes/memory/, episodic/, semantic/, working/
  *
  * OWASP MAPPING:
- *   ASI-01 Goal Hijacking, ASI-02 Excessive Agency,
- *   ASI-03 Unsafe Tool Use, ASI-04 Inadequate Sandboxing,
- *   ASI-05 Untrusted Tools, ASI-06 Memory Poisoning,
- *   ASI-07 Lack of Oversight, ASI-10 Supply Chain
+ *   ASI-01 Agent Goal Hijack, ASI-02 Tool Misuse & Exploitation,
+ *   ASI-03 Identity & Privilege Abuse, ASI-04 Agentic Supply Chain,
+ *   ASI-05 Unexpected Code Execution, ASI-06 Memory & Context Poisoning,
+ *   ASI-07 Insecure Inter-Agent Communication, ASI-08 Cascading Failures,
+ *   ASI-09 Human-Agent Trust Exploitation, ASI-10 Rogue Agents
  */
 
-import fs from 'fs';
-import path from 'path';
 import { BaseAgent, createFinding } from './base-agent.js';
 
 // =============================================================================
@@ -290,12 +289,12 @@ const PATTERNS = [
 // =============================================================================
 
 /**
- * Detect tool namespace collisions — two tools with the same name registered
+ * Detect tool namespace collisions — two tools with the same name registered // praxis-ignore AGENT_TOOL_SHELL_ACCESS — JSDoc comment
  * in the same registry (shadowing attack).
  */
 function checkToolNameCollisions(content, filePath, agent) {
   const findings = [];
-  const nameRe = /(?:registerTool|addTool|tools\.push|tools\.set)\s*\(\s*\{[^}]*?name\s*[:=]\s*['"]([^'"]+)['"]/gi;
+  const nameRe = /(?:registerTool|addTool|tools\.push|tools\.set)\s*\(\s*\{[^}]*?name\s*[:=]\s*['"]([^'"]+)['"]/gi; // praxis-ignore AGENT_TOOL_SHELL_ACCESS, MCP_TOOL_SHELL_EXEC — detector regex
   const names = new Map(); // name → first line number
 
   let match;
@@ -329,7 +328,7 @@ function checkToolNameCollisions(content, filePath, agent) {
 /**
  * Detect cross-agent trust chain: agent A passes its own tool context to
  * agent B unfiltered. Detected by looking for agent spawn calls where the
- * parent's full `tools` or `toolRegistry` is passed as-is.
+ * parent's full `tools` or `toolRegistry` is passed as-is. // praxis-ignore AGENT_TOOL_SHELL_ACCESS — JSDoc comment
  */
 function checkToolContextForwarding(content, filePath, agent) {
   const findings = [];
@@ -495,7 +494,7 @@ export class HermesSecurityAgent extends BaseAgent {
   /**
    * Identify files relevant to Hermes Agent analysis.
    */
-  _findHermesFiles(allFiles, rootPath) {
+  _findHermesFiles(allFiles, _rootPath) {
     const hermesFiles = new Set();
 
     for (const file of allFiles) {

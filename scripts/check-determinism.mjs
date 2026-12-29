@@ -45,7 +45,7 @@ function scan(label) {
   process.stderr.write(`  run ${label}…\n`);
   const res = spawnSync(
     process.execPath,
-    [CLI, 'scan', 'full', target, '--no-deps', '--no-cache', '--json', '--timeout', String(timeout)],
+    [CLI, 'scan', 'full', target, '--no-deps', '--no-cache', '--no-ai', '--json', '--timeout', String(timeout)],
     { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, cwd: REPO_ROOT }
   );
   if (res.status !== 0) {

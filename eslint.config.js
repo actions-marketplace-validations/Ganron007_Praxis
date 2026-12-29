@@ -13,7 +13,7 @@ export default [
   {
     files: ['cli/**/*.js'],
     languageOptions: {
-      ecmaVersion: 2024,
+      ecmaVersion: 'latest',
       sourceType: 'module',
       globals: {
         ...globals.node,
@@ -26,11 +26,21 @@ export default [
       },
     },
     rules: {
-      'no-unused-vars': ['warn', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
-      'no-empty': ['warn', { allowEmptyCatch: true }],
-      'no-constant-condition': ['warn', { checkLoops: false }],
+      'no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
+      'no-empty': ['error', { allowEmptyCatch: true }],
+      'no-constant-condition': ['error', { checkLoops: false }],
       'no-prototype-builtins': 'off',
-      'no-useless-escape': 'warn',
+      'no-useless-escape': 'error',
+    },
+  },
+  {
+    // UI-01 browser frontend: native ES modules served to the browser,
+    // executed only there — DOM/window globals are legitimate here.
+    files: ['cli/core/web/public/**/*.js'],
+    languageOptions: {
+      globals: {
+        ...globals.browser,
+      },
     },
   },
   {

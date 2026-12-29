@@ -1,0 +1,54 @@
+/* Praxis Web UI design tokens (UI-01) — single source for colour/spacing/type. */
+:root {
+  /* Match native controls (select popups, scrollbars, checkboxes, search clear) to the dark UI */
+  color-scheme: dark;
+  accent-color: #8b5cf6;
+
+  /* Neutral surface elevation hierarchy (calm, low-chroma) */
+  --bg-canvas: #080a12;
+  --bg-sidebar: #0a0d1a;
+  --bg-surface: #101424;
+  --bg-surface-2: #141a2e;
+  --bg-surface-3: #1a2138;
+  --border: #232946;
+  --border-strong: #2e3757;
+
+  /* One restrained accent */
+  --accent: #8b5cf6;
+  --accent-strong: #a78bfa;
+  --accent-soft: rgba(139, 92, 246, 0.16);
+
+  /* Text scale */
+  --text-main: #eef1f8;
+  --text-body: #c3cadd;
+  --text-muted: #8b94ad;
+  --text-dim: #626b86;
+
+  /* Semantic severity (WCAG-AA on surface backgrounds) */
+  --sev-critical: #f87171;
+  --sev-high: #fb923c;
+  --sev-medium: #fbbf24;
+  --sev-low: #38bdf8;
+  --sev-info: #94a3b8;
+
+  /* Evidence-tier pills */
+  --tier-proven: #34d399;
+  --tier-heuristic: #fbbf24;
+  --tier-advisory: #38bdf8;
+
+  /* Spacing scale (4px base) */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+
+  --radius: 10px;
+  --radius-sm: 6px;
+  --sidebar-w: 232px;
+  --topbar-h: 56px;
+
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+}

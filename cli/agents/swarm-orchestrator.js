@@ -6,7 +6,7 @@
  * --swarm sends the entire task to Kimi K2.6 and lets its native
  * 300-agent swarm handle parallel analysis.
  *
- * Each of Praxis's 23 attack classes is assigned as an explicit
+ * Each of Praxis's 28 attack classes is assigned as an explicit
  * sub-agent role. K2.6 fans out, each sub-agent scans for its class,
  * and results are returned as a consolidated findings array.
  *
@@ -14,21 +14,20 @@
  * HTML reports, and CI exit codes work unchanged.
  *
  * USAGE:
- *   npx praxis-sec red-team . --swarm
- *   npx praxis-sec red-team . --swarm --provider kimi
+ *   npx praxis-sec scan ai . --swarm
+ *   npx praxis-sec scan ai . --swarm --provider kimi
  */
 
-import fs from 'fs';
 import path from 'path';
-import { createProvider, autoDetectProvider } from '../providers/llm-provider.js';
-import { ReconAgent } from './recon-agent.js';
-import { createFinding } from './base-agent.js';
+import { autoDetectProvider } from '../providers/llm-provider.js';
+import { resolveProjectFile } from '../core/fs.js';
+import { createFinding, readFileCapped, SEVERITIES } from './base-agent.js';
 
 // =============================================================================
 // AGENT ROLE DEFINITIONS — maps Praxis's 23 attack classes to swarm roles
 // =============================================================================
 
-const SWARM_ROLES = [
+export const SWARM_ROLES = [
   { id: 'injection',           name: 'Injection Tester',            desc: 'SQL injection, command injection, LDAP injection, XPath injection, template injection' },
   { id: 'auth-bypass',         name: 'Auth Bypass Agent',           desc: 'Authentication bypass, authorization flaws, privilege escalation, JWT weaknesses' },
   { id: 'ssrf',                name: 'SSRF Prober',                 desc: 'Server-side request forgery, SSRF via redirects, internal service exposure' },
@@ -38,7 +37,7 @@ const SWARM_ROLES = [
   { id: 'mobile',              name: 'Mobile Scanner',             desc: 'Insecure data storage, weak crypto, insecure communication, exported components' },
   { id: 'git-history',         name: 'Git History Scanner',        desc: 'Secrets committed in git history, deleted files with sensitive data' },
   { id: 'cicd',                name: 'CI/CD Scanner',              desc: 'Insecure GitHub Actions, exposed secrets in workflows, artifact poisoning' },
-  { id: 'api-fuzzer',          name: 'API Fuzzer',                 desc: 'Missing input validation, mass assignment, insecure direct object references (IDOR)' },
+  { id: 'api-fuzzer',          name: 'API Surface Auditor (static)', desc: 'Missing input validation, mass assignment, insecure direct object references (IDOR) — static analysis only, no dynamic fuzzing' },
   { id: 'supabase-rls',        name: 'Supabase RLS Agent',         desc: 'Missing row-level security, exposed Supabase service keys, insecure RLS policies' },
   { id: 'mcp-security',        name: 'MCP Security Agent',         desc: 'Tool poisoning, MCP server misconfiguration, unsafe tool definitions' },
   { id: 'agentic-security',    name: 'Agentic Security Agent',     desc: 'Agentic loop vulnerabilities, unsafe tool use, context window attacks' },
@@ -52,7 +51,15 @@ const SWARM_ROLES = [
   { id: 'hermes-security',     name: 'Hermes Security Agent',      desc: 'Hermes CLI security, agent tool permissions, orchestrator misconfiguration' },
   { id: 'agent-attestation',   name: 'Agent Attestation Agent',    desc: 'Missing agent identity verification, unauthenticated agent-to-agent calls' },
   { id: 'agentic-supply-chain', name: 'Agentic Supply Chain Agent', desc: 'Compromised AI integrations, OAuth scope creep, MCP server supply chain' },
+  { id: 'model-file',          name: 'Model File Scanner',          desc: 'Unsafe pickle/checkpoint formats, missing model cards, malicious model artifacts' },
+  { id: 'prompt-injection',    name: 'Prompt Injection Prober',     desc: 'Direct and indirect prompt injection signatures in code and content' },
+  { id: 'agent-telemetry',     name: 'Agent Telemetry Agent',       desc: 'Transcript/log secret leakage, shell hazards, exfiltration markers in agent telemetry' },
+  { id: 'endpoint-abuse',      name: 'Endpoint Agent Abuse Agent',  desc: 'Local agent abuse techniques: hook persistence, gateway overrides, committed agent state' },
+  { id: 'ai-infra',            name: 'AI Infrastructure Inventory', desc: 'Exposed self-hosted LLM/vector endpoints, gateway misconfiguration, IaC posture' },
 ];
+
+// Blended spend estimate used for budget enforcement: $2.00 per 1M tokens.
+const ESTIMATED_CENTS_PER_1M_TOKENS = 200;
 
 // Max file content to include in the swarm prompt (cost control)
 const MAX_FILE_CHARS = 200_000;
@@ -73,26 +80,21 @@ export class SwarmOrchestrator {
     this.provider = options.provider;
     this.verbose = options.verbose || false;
     this.budgetCents = options.budgetCents ?? 200;
+    this.budgetExceeded = false;
+    this.estimatedSpendCents = 0;
   }
 
   static create(rootPath, options = {}) {
-    if (typeof options.provider === 'string') {
-      // Explicit provider requested
-      const provider = autoDetectProvider(rootPath, { provider: options.provider, model: options.model });
-      if (!provider) return null;
-      return new SwarmOrchestrator({ provider, verbose: options.verbose, budgetCents: options.budgetCents });
-    }
-
-    // Auto-select: prefer deepseek-flash (1M ctx, cheap) then kimi as fallback
-    for (const [providerName, swarmModel] of [
-      ['deepseek-flash', 'deepseek-v4-flash'],
-      ['kimi',           'moonshot-v1-128k'],
-    ]) {
-      const provider = autoDetectProvider(rootPath, { provider: providerName, model: swarmModel });
-      if (provider) return new SwarmOrchestrator({ provider, verbose: options.verbose, budgetCents: options.budgetCents });
-    }
-
-    return null;
+    // Zero hardwired providers: honor explicit --provider/--local/--base-url,
+    // then PRAXIS_LLM_PROVIDER, then any configured .env key (e.g. OpenAI).
+    const provider = autoDetectProvider(rootPath, {
+      provider: options.provider,
+      baseUrl: options.baseUrl,
+      model: options.model,
+      local: options.local,
+    });
+    if (!provider) return null;
+    return new SwarmOrchestrator({ provider, verbose: options.verbose, budgetCents: options.budgetCents });
   }
 
   /**
@@ -104,20 +106,38 @@ export class SwarmOrchestrator {
    * @returns {Promise<object[]>} — findings[]
    */
   async run(rootPath, reconData, files) {
-    const codeBundle = this._bundleCode(rootPath, files);
-    const prompt = this._buildSwarmPrompt(reconData, codeBundle, rootPath);
+    this.budgetExceeded = false;
+    let codeBundle = this._bundleCode(rootPath, files);
+    let prompt = this._buildSwarmPrompt(reconData, codeBundle, rootPath);
+
+    // Budget enforcement: estimate spend before calling the provider; shrink
+    // the code bundle to fit, and refuse the call entirely if even the
+    // minimal prompt exceeds budget (surfaced via budgetExceeded, never
+    // silently overspent).
+    const estimateFor = (p) => Math.ceil((((p.length + 4096) / 4) / 1_000_000) * ESTIMATED_CENTS_PER_1M_TOKENS);
+    let estimated = estimateFor(prompt);
+    while (estimated > this.budgetCents && codeBundle.length > 2000) {
+      codeBundle = codeBundle.slice(0, Math.floor(codeBundle.length / 2));
+      prompt = this._buildSwarmPrompt(reconData, codeBundle, rootPath);
+      estimated = estimateFor(prompt);
+    }
+    this.estimatedSpendCents = estimated;
+    if (estimated > this.budgetCents) {
+      this.budgetExceeded = true;
+      if (this.verbose) console.log(`  [Swarm] Budget exceeded: estimated ${estimated}¢ > budget ${this.budgetCents}¢ — provider call refused.`);
+      return [];
+    }
 
     const systemPrompt = `You are a security swarm coordinator. You MUST respond with ONLY a valid JSON object — no prose, no markdown, no explanation, no code fences. Your response must start with { and end with }. Deploy all ${SWARM_ROLES.length} sub-agents, each scanning for their attack class, then output the consolidated JSON findings.`;
 
     const jsonInstruction = '\n\nOutput a JSON object with exactly these keys: {"findings":[{"agentId":"<agent-id>","file":"<relative-path>","line":<number>,"severity":"critical|high|medium|low","rule":"<rule-id>","title":"<title>","description":"<description>","remediation":"<fix>"}],"agentSummary":[{"agentId":"<agent-id>","findingCount":<number>,"status":"clean|findings"}]}';
 
     const text = await this.provider.complete(systemPrompt, prompt + jsonInstruction, { maxTokens: 8192, jsonMode: true });
-    let raw = null;
+    let raw;
     try {
       raw = JSON.parse(text || '{}');
     } catch {
       if (this.verbose) console.log('  [Swarm] JSON parse failed. Preview:', text?.slice(0, 200));
-      raw = null;
     }
 
     return this._mapFindings(raw?.findings ?? [], rootPath);
@@ -132,7 +152,8 @@ export class SwarmOrchestrator {
       if (totalChars >= MAX_FILE_CHARS) break;
       try {
         const relPath = path.relative(rootPath, filePath);
-        const content = fs.readFileSync(filePath, 'utf-8');
+        const content = readFileCapped(filePath);
+        if (content === null) continue;
         const snippet = content.slice(0, Math.min(8000, MAX_FILE_CHARS - totalChars));
         bundle += `\n\n### ${relPath}\n\`\`\`\n${snippet}\n\`\`\``;
         totalChars += snippet.length;
@@ -181,17 +202,33 @@ ${codeBundle}`;
   _mapFindings(rawFindings, rootPath) {
     return rawFindings.map(r => {
       const role = SWARM_ROLES.find(a => a.id === r.agentId) || { name: 'SwarmAgent', id: r.agentId };
+      let file = null;
+      if (r.file) {
+        try {
+          file = resolveProjectFile(rootPath, r.file);
+        } catch {
+          file = null;
+        }
+      }
+      // LLMs return free-form severities ("SEVERE", "warning", ...).
+      // createFinding throws on unknown values, which would abort the whole
+      // swarm mapping — normalize/clamp instead.
+      let severity = String(r.severity || '').trim().toLowerCase().replace(/[^a-z]/g, '');
+      if (!SEVERITIES.includes(severity)) {
+        severity = { severe: 'critical', error: 'high', moderate: 'medium', warning: 'medium', minor: 'low', note: 'info' }[severity] || 'medium';
+      }
       return createFinding({
-        file: r.file ? path.resolve(rootPath, r.file) : null,
+        file,
         line: r.line || 0,
-        severity: r.severity || 'medium',
+        severity,
         confidence: 'medium',
+        evidenceTier: 'advisory',
         rule: r.rule || `swarm:${role.id}`,
         title: r.title,
         description: r.description,
         matched: r.matched || '',
-        remediation: r.remediation || '',
-        category: role.name,
+        fix: r.remediation || r.fix || '',
+        category: 'llm',
       });
     });
   }

@@ -5,13 +5,14 @@
  * Pure functions that transform a source line to fix a security issue.
  * Each rule maps to a finding rule name from the agents.
  *
- * Used by `praxis remediate --all` to auto-fix agent-detected issues
+ * Used by `praxis fix quick --all` to auto-fix agent-detected issues
  * beyond just secrets.
  */
 
 export const AUTOFIX_RULES = [
   {
     rule: 'TLS_REJECT_UNAUTHORIZED',
+    aliases: ['TLS_REJECT_UNAUTH_FALSE'],
     match: /rejectUnauthorized\s*:\s*false/g,
     replace: (line) => line.replace(/rejectUnauthorized\s*:\s*false/, 'rejectUnauthorized: true // TODO: configure proper CA bundle'),
     description: 'Enable TLS certificate verification',
@@ -21,7 +22,7 @@ export const AUTOFIX_RULES = [
     match: /FROM\s+(\S+):latest/gi,
     replace: (line) => {
       return line.replace(/FROM\s+(\S+):latest/i, (_, image) => {
-        const pinned = { node: 'node:20-alpine', python: 'python:3.12-slim', nginx: 'nginx:1.25-alpine', ruby: 'ruby:3.3-slim' };
+        const pinned = { node: 'node:24-alpine', python: 'python:3.12-slim', nginx: 'nginx:1.25-alpine', ruby: 'ruby:3.3-slim' };
         return `FROM ${pinned[image] || image + ':latest'} # TODO: pin to specific version`;
       });
     },
@@ -39,6 +40,7 @@ export const AUTOFIX_RULES = [
   },
   {
     rule: 'XSS_DANGEROUS_INNER_HTML',
+    aliases: ['XSS_DANGEROUS_HTML'],
     match: /dangerouslySetInnerHTML\s*=\s*\{\s*\{\s*__html\s*:\s*([^}]+)\}\s*\}/g, // praxis-ignore: autofix pattern
     replace: (line) => {
       return line.replace(
@@ -56,11 +58,15 @@ export const AUTOFIX_RULES = [
   },
 ];
 
+export function findAutofixRule(rule) {
+  return AUTOFIX_RULES.find(r => r.rule === rule || (r.aliases && r.aliases.includes(rule))) || null;
+}
+
 /**
  * Check if a finding's rule has an autofix available.
  */
 export function hasAutofix(rule) {
-  return AUTOFIX_RULES.some(r => r.rule === rule);
+  return Boolean(findAutofixRule(rule));
 }
 
 /**
@@ -68,7 +74,7 @@ export function hasAutofix(rule) {
  * Returns the fixed line, or the original if no rule matches.
  */
 export function applyAutofix(rule, line) {
-  const fixRule = AUTOFIX_RULES.find(r => r.rule === rule);
+  const fixRule = findAutofixRule(rule);
   if (!fixRule) return line;
   return fixRule.replace(line);
 }
